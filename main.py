@@ -6,6 +6,13 @@ A GUI application for X-ray diffraction phase matching using AMCSD database
 
 import os
 import sys
+
+# Cap BLAS/OpenMP pools before numpy/OpenBLAS load. Nested parallel LU from a
+# Qt worker thread has blown the stack on many-core Macs (SIGSEGV in
+# dgetrf_parallel). Must run before the gui imports pull numpy in.
+from utils.blas_threads import configure_process_blas_threads
+configure_process_blas_threads(1)
+
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QApplication
 from gui.main_window import XRDMainWindow

@@ -100,13 +100,14 @@ def inv_d_squared(hkl: np.ndarray, cell: Dict) -> Optional[np.ndarray]:
     metric = metric_tensor(cell)
     if metric is None:
         return None
+    indices = np.atleast_2d(np.asarray(hkl, dtype=float))
     try:
-        reciprocal = np.linalg.inv(metric)
+        # hᵀ G⁻¹ h via solve — avoids forming G⁻¹ and the OpenBLAS inv path
+        # that has overflowed QThread stacks under nested parallelism.
+        solved = np.linalg.solve(metric, indices.T)
     except np.linalg.LinAlgError:
         return None
-    indices = np.atleast_2d(np.asarray(hkl, dtype=float))
-    values = np.einsum('ij,jk,ik->i', indices, reciprocal, indices)
-    return values
+    return np.einsum('ij,ij->j', indices.T, solved)
 
 
 def d_spacings(hkl: np.ndarray, cell: Dict) -> Optional[np.ndarray]:

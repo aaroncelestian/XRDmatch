@@ -26,6 +26,9 @@ class RefinementWorker(QThread):
     the signals carry the results back, which Qt queues onto the GUI thread.
     """
 
+    # Qt's default pthread stack is tight for OpenBLAS LU; give the worker room.
+    _STACK_BYTES = 8 * 1024 * 1024
+
     progressed = pyqtSignal(dict)
     logged = pyqtSignal(str)
     finished_ok = pyqtSignal(dict)
@@ -36,6 +39,8 @@ class RefinementWorker(QThread):
         self._analyzer = analyzer
         self._kwargs = call_kwargs
         self._cancel = False
+        if self.stackSize() < self._STACK_BYTES:
+            self.setStackSize(self._STACK_BYTES)
 
     def cancel(self):
         self._cancel = True
@@ -44,13 +49,18 @@ class RefinementWorker(QThread):
         return self._cancel
 
     def run(self):
+        from utils.blas_threads import limit_blas_threads
+
         try:
-            results = self._analyzer.perform_lebail_refinement(
-                progress_callback=self.progressed.emit,
-                log_callback=self.logged.emit,
-                cancel_check=lambda: self._cancel,
-                **self._kwargs,
-            )
+            # One BLAS thread: nested OpenBLAS pools on this QThread have
+            # segfaulted (dgetrf_parallel / stack overflow) on many-core Macs.
+            with limit_blas_threads(1):
+                results = self._analyzer.perform_lebail_refinement(
+                    progress_callback=self.progressed.emit,
+                    log_callback=self.logged.emit,
+                    cancel_check=lambda: self._cancel,
+                    **self._kwargs,
+                )
         except Exception as e:  # noqa: BLE001 - reported to the user verbatim
             self.failed.emit(str(e))
             return
