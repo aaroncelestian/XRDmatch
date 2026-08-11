@@ -12,10 +12,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-# Official AMCSD bulk downloads (updated periodically by RRUFF)
-AMCSD_DIF_ZIP_URL = "https://rruff.geo.arizona.edu/AMS/zipped_files/dif.zip"
-AMCSD_CIF_ZIP_URL = "https://rruff.geo.arizona.edu/AMS/zipped_files/cif.zip"
-AMCSD_DOWNLOAD_PAGE = "https://rruff.geo.arizona.edu/AMS/zipped_files/"
+# Official AMCSD bulk downloads (updated periodically by RRUFF).
+# Prefer www.rruff.net — the Arizona geo host often times out.
+AMCSD_DOWNLOAD_PAGE = "https://www.rruff.net/AMS/zipped_files/"
+AMCSD_DIF_ZIP_URLS = (
+    "https://www.rruff.net/AMS/zipped_files/dif.zip",
+    "https://rruff.geo.arizona.edu/AMS/zipped_files/dif.zip",
+)
+AMCSD_CIF_ZIP_URLS = (
+    "https://www.rruff.net/AMS/zipped_files/cif.zip",
+    "https://rruff.geo.arizona.edu/AMS/zipped_files/cif.zip",
+)
+# Back-compat aliases (primary mirror)
+AMCSD_DIF_ZIP_URL = AMCSD_DIF_ZIP_URLS[0]
+AMCSD_CIF_ZIP_URL = AMCSD_CIF_ZIP_URLS[0]
 
 DEFAULT_INDEX_NAME = "xrd_search_index_0.020_5_90.pkl"
 
@@ -151,7 +161,7 @@ def get_setup_status(db_manager=None, data_dir: Optional[Path] = None) -> SetupS
         cif_detail = f"Found cif.zip ({_format_size(cif.stat().st_size)})"
     else:
         cif_ready = False
-        cif_detail = "Optional — enables CIF viewing and cell metadata"
+        cif_detail = "Optional — structure viewing only (not used for patterns)"
 
     return SetupStatus(
         dif_path=dif,
@@ -213,6 +223,39 @@ def download_file(
     return dest
 
 
+def download_file_with_fallback(
+    urls: Tuple[str, ...],
+    dest: Path,
+    progress_callback: Optional[Callable[[int], None]] = None,
+    status_callback: Optional[Callable[[str], None]] = None,
+) -> Path:
+    """Try each URL in order; raise a combined error if all fail."""
+    errors: List[str] = []
+    for i, url in enumerate(urls):
+        try:
+            if status_callback and i > 0:
+                status_callback(f"Primary mirror failed — trying fallback…")
+            return download_file(
+                url,
+                dest,
+                progress_callback=progress_callback,
+                status_callback=status_callback,
+            )
+        except Exception as exc:
+            errors.append(f"{url}: {exc}")
+            partial = Path(dest).with_suffix(Path(dest).suffix + ".partial")
+            if partial.is_file():
+                try:
+                    partial.unlink()
+                except OSError:
+                    pass
+
+    detail = "\n".join(errors) if errors else "no URLs provided"
+    raise RuntimeError(
+        f"Could not download {Path(dest).name} from any AMCSD mirror.\n\n{detail}"
+    )
+
+
 def ensure_dif_archive(
     data_dir: Optional[Path] = None,
     progress_callback: Optional[Callable[[int], None]] = None,
@@ -227,8 +270,8 @@ def ensure_dif_archive(
         return existing
 
     dest = root / "dif.zip"
-    return download_file(
-        AMCSD_DIF_ZIP_URL,
+    return download_file_with_fallback(
+        AMCSD_DIF_ZIP_URLS,
         dest,
         progress_callback=progress_callback,
         status_callback=status_callback,
@@ -247,8 +290,8 @@ def ensure_cif_archive(
         if status_callback:
             status_callback(f"Using existing {dest.name}")
         return dest
-    return download_file(
-        AMCSD_CIF_ZIP_URL,
+    return download_file_with_fallback(
+        AMCSD_CIF_ZIP_URLS,
         dest,
         progress_callback=progress_callback,
         status_callback=status_callback,
@@ -267,5 +310,8 @@ def next_incomplete_step(status: SetupStatus, include_cif: bool = True) -> Tuple
     if not status.index_ready:
         return (3, "Build the ultra-fast search index used by the Phases tab.")
     if include_cif and not status.cif_ready:
-        return (4, "Download the CIF archive for structure viewing (optional).")
+        return (
+            4,
+            "Download the CIF archive for structure viewing (optional; does not add patterns).",
+        )
     return (0, "Setup is complete. You can close this window.")

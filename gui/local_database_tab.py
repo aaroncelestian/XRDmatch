@@ -8,7 +8,8 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
                              QLabel, QTableWidget, QTableWidgetItem, QGroupBox,
                              QProgressBar, QTextEdit, QFileDialog, QMessageBox,
                              QSplitter, QLineEdit, QComboBox, QSpinBox, QRadioButton,
-                             QDoubleSpinBox, QMenu, QApplication, QCheckBox)
+                             QDoubleSpinBox, QMenu, QApplication, QCheckBox, QFrame,
+                             QSizePolicy)
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor
 from utils.local_database import LocalCIFDatabase
@@ -18,6 +19,7 @@ from utils.conditions import (AMBIENT_MAX_PRESSURE_GPA, AMBIENT_MAX_TEMPERATURE_
 from utils.database_setup import get_setup_status
 from gui.dialogs.cif_dialog import CifViewerDialog
 from gui.dialogs.database_setup_dialog import DatabaseSetupDialog
+from gui.widgets.section import CollapsibleSection
 
 class DatabaseImportThread(QThread):
     """Thread for importing CIF files to local database"""
@@ -155,6 +157,65 @@ class CommonMineralsCalculationThread(QThread):
             self.status_updated.emit(f"Calculation error: {str(e)}")
             self.calculation_complete.emit(0)
 
+class _PipelineNode(QFrame):
+    """Compact status chip; full detail lives in the hover tooltip."""
+
+    def __init__(self, title: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("pipelineNode")
+        self.setFrameShape(QFrame.StyledPanel)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self._title = title
+        self._detail = ""
+        self._status_word = "Pending"
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(6)
+
+        self.marker = QLabel("○")
+        self.marker.setFixedWidth(16)
+        self.marker.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.marker)
+
+        self.title_label = QLabel(title)
+        layout.addWidget(self.title_label, 1)
+
+    def set_state(self, done: bool, detail: str, current: bool = False):
+        self._detail = detail or ""
+        if done:
+            self.marker.setText("✓")
+            self.marker.setStyleSheet("color: #2A7A4B; font-weight: bold;")
+            self._status_word = "Done"
+        elif current:
+            self.marker.setText("→")
+            self.marker.setStyleSheet("color: #1B6B7A; font-weight: bold;")
+            self._status_word = "Next"
+        else:
+            self.marker.setText("○")
+            self.marker.setStyleSheet("")
+            self._status_word = "Pending"
+
+        tip = f"{self._title} — {self._status_word}"
+        if self._detail:
+            tip = f"{tip}\n{self._detail}"
+        tip += "\n\nClick for details."
+        self.setToolTip(tip)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            body = self._detail or "No details yet."
+            QMessageBox.information(
+                self,
+                self._title,
+                f"{self._status_word}\n\n{body}",
+            )
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
 class LocalDatabaseTab(QWidget):
     """Tab for managing local CIF database"""
     
@@ -182,10 +243,35 @@ class LocalDatabaseTab(QWidget):
         layout.addWidget(self.create_results_section(), 1)
 
     def create_database_management_section(self):
-        """Create database management controls"""
+        """Pipeline status + primary setup, with advanced tools collapsed."""
         group = QGroupBox("Database Management")
         layout = QVBoxLayout(group)
         layout.setSpacing(8)
+
+        caption = QLabel(
+            "Download DIF + CIF → Import patterns → Build search index. "
+            "Hover or click a step for details. Patterns come from DIF; CIF is for viewing."
+        )
+        caption.setObjectName("mutedLabel")
+        caption.setWordWrap(True)
+        layout.addWidget(caption)
+
+        pipeline = QHBoxLayout()
+        pipeline.setSpacing(4)
+        self.pipe_dif = _PipelineNode("DIF")
+        self.pipe_cif = _PipelineNode("CIF")
+        self.pipe_db = _PipelineNode("Import")
+        self.pipe_index = _PipelineNode("Index")
+        nodes = (self.pipe_dif, self.pipe_cif, self.pipe_db, self.pipe_index)
+        for i, node in enumerate(nodes):
+            pipeline.addWidget(node, 1)
+            if i < len(nodes) - 1:
+                arrow = QLabel("→")
+                arrow.setObjectName("mutedLabel")
+                arrow.setAlignment(Qt.AlignCenter)
+                arrow.setFixedWidth(18)
+                pipeline.addWidget(arrow, 0)
+        layout.addLayout(pipeline)
 
         stats_layout = QHBoxLayout()
         self.stats_label = QLabel("Database: Loading...")
@@ -194,18 +280,23 @@ class LocalDatabaseTab(QWidget):
         self.setup_db_btn = QPushButton("Set Up Database…")
         self.setup_db_btn.setObjectName("primaryButton")
         self.setup_db_btn.setToolTip(
-            "Guided first-time setup: download AMCSD data, import patterns, "
+            "Guided setup: download AMCSD DIF (and optional CIF), import patterns, "
             "and build the search index"
         )
         self.setup_db_btn.clicked.connect(self.open_database_setup)
         stats_layout.addWidget(self.setup_db_btn)
 
-        refresh_btn = QPushButton("Refresh Stats")
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.setToolTip("Refresh database and pipeline status")
         refresh_btn.clicked.connect(self.update_database_stats)
         stats_layout.addWidget(refresh_btn)
         layout.addLayout(stats_layout)
 
-        # 2-column action grid
+        advanced = QWidget()
+        adv_layout = QVBoxLayout(advanced)
+        adv_layout.setContentsMargins(4, 4, 4, 4)
+        adv_layout.setSpacing(6)
+
         grid = QHBoxLayout()
         left_col = QVBoxLayout()
         right_col = QVBoxLayout()
@@ -226,14 +317,15 @@ class LocalDatabaseTab(QWidget):
         left_col.addWidget(update_rir_btn)
 
         amcsd_bulk_btn = QPushButton("Import AMCSD Bulk DIF")
-        amcsd_bulk_btn.setObjectName("primaryButton")
         amcsd_bulk_btn.clicked.connect(self.import_amcsd_bulk_dif)
         amcsd_bulk_btn.setToolTip("Import entire AMCSD bulk DIF file (all minerals)")
         right_col.addWidget(amcsd_bulk_btn)
 
         cif_to_dif_btn = QPushButton("Generate DIF from CIF")
         cif_to_dif_btn.clicked.connect(self.generate_dif_from_cif)
-        cif_to_dif_btn.setToolTip("Convert CIF files to DIF format with pseudo-Voigt profiles")
+        cif_to_dif_btn.setToolTip(
+            "Convert your own CIF files to DIF, then optionally import them"
+        )
         right_col.addWidget(cif_to_dif_btn)
 
         diffraction_stats_btn = QPushButton("Show Pattern Statistics")
@@ -243,9 +335,8 @@ class LocalDatabaseTab(QWidget):
 
         grid.addLayout(left_col)
         grid.addLayout(right_col)
-        layout.addLayout(grid)
+        adv_layout.addLayout(grid)
 
-        # Ultra-fast search index (Phases tab uses this; build/rebuild lives here only)
         index_row = QHBoxLayout()
         index_row.addWidget(QLabel("Index grid:"))
         self.index_grid_spin = QDoubleSpinBox()
@@ -265,7 +356,10 @@ class LocalDatabaseTab(QWidget):
         self.index_status_label = QLabel("")
         self.index_status_label.setObjectName("mutedLabel")
         index_row.addWidget(self.index_status_label, 1)
-        layout.addLayout(index_row)
+        adv_layout.addLayout(index_row)
+
+        self.advanced_section = CollapsibleSection("Advanced", advanced, expanded=False)
+        layout.addWidget(self.advanced_section)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
@@ -382,7 +476,7 @@ class LocalDatabaseTab(QWidget):
         return group
 
     def update_database_stats(self):
-        """Update database statistics display"""
+        """Update database statistics display and pipeline status."""
         try:
             stats = self.db_manager.get_database_stats()
             diffraction_stats = self.db_manager.get_diffraction_statistics()
@@ -397,16 +491,49 @@ class LocalDatabaseTab(QWidget):
                               f"({diffraction_stats['coverage_percentage']:.1f}% coverage)")
                 self.stats_label.setText(base_stats + pattern_info)
             else:
-                self.stats_label.setText(base_stats + " | No diffraction patterns calculated")
+                self.stats_label.setText(base_stats + " | No diffraction patterns")
 
             setup = get_setup_status(self.db_manager)
             if setup.required_complete:
                 self.setup_db_btn.setText("Database Setup…")
             else:
                 self.setup_db_btn.setText("Set Up Database…")
+            self._update_pipeline_status(setup)
                 
         except Exception as e:
             self.stats_label.setText(f"Database error: {e}")
+
+    def _update_pipeline_status(self, setup=None):
+        """Refresh the Download → Import → Index status strip."""
+        try:
+            status = setup if setup is not None else get_setup_status(self.db_manager)
+        except Exception:
+            return
+
+        if not status.dif_ready:
+            current = "dif"
+        elif not status.database_ready:
+            current = "db"
+        elif not status.index_ready:
+            current = "index"
+        elif not status.cif_ready:
+            current = "cif"
+        else:
+            current = None
+
+        self.pipe_dif.set_state(
+            status.dif_ready, status.dif_detail, current=current == "dif"
+        )
+        self.pipe_cif.set_state(
+            status.cif_ready, status.cif_detail, current=current == "cif"
+        )
+        self.pipe_db.set_state(
+            status.database_ready, status.database_detail, current=current == "db"
+        )
+        self.pipe_index.set_state(
+            status.index_ready, status.index_detail, current=current == "index"
+        )
+        self._update_index_status_label(status)
 
     def open_database_setup(self):
         """Open the guided first-time database setup walkthrough."""
@@ -444,16 +571,16 @@ class LocalDatabaseTab(QWidget):
 
     def _on_setup_finished(self):
         self.update_database_stats()
-        self._update_index_status_label()
         try:
             self.cif_repo.reload()
         except Exception as exc:
             print(f"CIF repository reload after setup: {exc}")
 
-    def _update_index_status_label(self):
+    def _update_index_status_label(self, status=None):
         """Refresh the index status line after setup or a manual rebuild."""
         try:
-            status = get_setup_status(self.db_manager)
+            if status is None:
+                status = get_setup_status(self.db_manager)
             if status.index_ready:
                 self.index_status_label.setText(status.index_detail)
             else:
@@ -494,6 +621,7 @@ class LocalDatabaseTab(QWidget):
                     f"Memory usage: {stats.get('matrix_size_mb', 0):.1f} MB",
                 )
                 self.status_label.setText("Search index ready")
+                self._update_pipeline_status()
             else:
                 self.index_status_label.setText("Build failed")
                 QMessageBox.warning(

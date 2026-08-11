@@ -2,9 +2,13 @@
 Main window for XRD Phase Matching — file browser + tool tabs workspace.
 """
 
+import subprocess
+from pathlib import Path
+
+from PyQt5.QtCore import QThread, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QMainWindow, QStatusBar, QToolBar, QAction, QFileDialog,
-    QMessageBox, QApplication,
+    QMessageBox, QApplication, QProgressDialog,
 )
 from PyQt5.QtGui import QKeySequence
 
@@ -16,6 +20,114 @@ from .theme import (
 )
 
 
+def _project_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+class _GitUpdateWorker(QThread):
+    """Fetch/pull from origin and report how many files changed."""
+
+    finished_ok = pyqtSignal(str)  # user-facing summary
+    failed = pyqtSignal(str)
+
+    def run(self):
+        root = _project_root()
+        try:
+            def _git(*args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    ["git", *args],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+
+            if not (root / ".git").exists():
+                self.failed.emit(
+                    "This install is not a git checkout, so updates cannot be "
+                    "pulled automatically."
+                )
+                return
+
+            before = _git("rev-parse", "HEAD")
+            if before.returncode != 0:
+                self.failed.emit(before.stderr.strip() or "Could not read current revision.")
+                return
+            before_sha = before.stdout.strip()
+
+            fetch = _git("fetch", "origin")
+            if fetch.returncode != 0:
+                self.failed.emit(
+                    fetch.stderr.strip()
+                    or "git fetch failed. Check your network connection."
+                )
+                return
+
+            upstream = _git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+            if upstream.returncode != 0:
+                # Fall back to origin/main or origin/master
+                for branch in ("origin/main", "origin/master"):
+                    probe = _git("rev-parse", "--verify", branch)
+                    if probe.returncode == 0:
+                        remote_ref = branch
+                        break
+                else:
+                    self.failed.emit(
+                        "No upstream branch is configured. "
+                        "Set upstream with: git branch -u origin/main"
+                    )
+                    return
+            else:
+                remote_ref = upstream.stdout.strip()
+
+            ahead_behind = _git("rev-list", "--left-right", "--count", f"HEAD...{remote_ref}")
+            if ahead_behind.returncode != 0:
+                self.failed.emit(ahead_behind.stderr.strip() or "Could not compare to remote.")
+                return
+            parts = ahead_behind.stdout.strip().split()
+            behind = int(parts[1]) if len(parts) == 2 else 0
+
+            if behind == 0:
+                self.finished_ok.emit("You're up to date. No files were updated.")
+                return
+
+            # Prefer merge pull so local uncommitted edits are not discarded
+            pull = _git("pull", "--ff-only", "origin")
+            if pull.returncode != 0:
+                # Retry without --ff-only if the remote was specified via @{u}
+                pull = _git("pull", "--ff-only")
+            if pull.returncode != 0:
+                detail = (pull.stderr or pull.stdout or "").strip()
+                self.failed.emit(
+                    "Updates are available but could not be applied with a "
+                    "fast-forward pull (local changes may conflict).\n\n"
+                    f"{detail}"
+                )
+                return
+
+            after = _git("rev-parse", "HEAD")
+            after_sha = after.stdout.strip() if after.returncode == 0 else ""
+
+            changed = _git("diff", "--name-only", f"{before_sha}..{after_sha}")
+            names = [
+                line.strip()
+                for line in (changed.stdout or "").splitlines()
+                if line.strip()
+            ]
+            n = len(names)
+            preview = "\n".join(f"  • {name}" for name in names[:12])
+            more = f"\n  …and {n - 12} more" if n > 12 else ""
+            self.finished_ok.emit(
+                f"Updated {n} file{'s' if n != 1 else ''} "
+                f"({behind} commit{'s' if behind != 1 else ''} pulled).\n\n"
+                f"{preview}{more}"
+            )
+        except subprocess.TimeoutExpired:
+            self.failed.emit("Timed out while contacting the remote repository.")
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class XRDMainWindow(QMainWindow):
     """Main application window hosting the analysis workspace."""
 
@@ -23,6 +135,8 @@ class XRDMainWindow(QMainWindow):
         super().__init__()
         self.session = AnalysisSession(self)
         self.settings_dialog = None
+        self._update_worker = None
+        self._update_progress = None
         self.init_ui()
         self.setup_menus()
         self.setup_toolbar()
@@ -43,6 +157,10 @@ class XRDMainWindow(QMainWindow):
 
     def setup_menus(self):
         menubar = self.menuBar()
+        # Keep File / Tools / Help inside the window. On macOS the native
+        # menubar lives under "Python" at the top of the screen and is easy
+        # to miss when running from Anaconda / a script.
+        menubar.setNativeMenuBar(False)
 
         file_menu = menubar.addMenu("&File")
         open_folder_action = QAction("Open &Folder…", self)
@@ -93,6 +211,10 @@ class XRDMainWindow(QMainWindow):
         tools_menu.addAction(settings_action)
 
         help_menu = menubar.addMenu("&Help")
+        update_action = QAction("Check for &Updates…", self)
+        update_action.triggered.connect(self.check_for_updates)
+        help_menu.addAction(update_action)
+        help_menu.addSeparator()
         about_action = QAction("&About", self)
         about_action.triggered.connect(self.show_about)
         help_menu.addAction(about_action)
@@ -171,6 +293,40 @@ class XRDMainWindow(QMainWindow):
         self.settings_dialog.show()
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()
+
+    def check_for_updates(self):
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+
+        self._update_progress = QProgressDialog(
+            "Checking for updates…", None, 0, 0, self
+        )
+        self._update_progress.setWindowTitle("Check for Updates")
+        self._update_progress.setWindowModality(Qt.WindowModal)
+        self._update_progress.setMinimumDuration(0)
+        self._update_progress.setCancelButton(None)
+        self._update_progress.show()
+
+        self._update_worker = _GitUpdateWorker(self)
+        self._update_worker.finished_ok.connect(self._on_update_finished)
+        self._update_worker.failed.connect(self._on_update_failed)
+        self._update_worker.start()
+        self.status_bar.showMessage("Checking for updates…")
+
+    def _close_update_progress(self):
+        if self._update_progress is not None:
+            self._update_progress.close()
+            self._update_progress = None
+
+    def _on_update_finished(self, summary: str):
+        self._close_update_progress()
+        self.status_bar.showMessage("Update check finished")
+        QMessageBox.information(self, "Check for Updates", summary)
+
+    def _on_update_failed(self, message: str):
+        self._close_update_progress()
+        self.status_bar.showMessage("Update check failed")
+        QMessageBox.warning(self, "Check for Updates", message)
 
     def show_about(self):
         QMessageBox.about(

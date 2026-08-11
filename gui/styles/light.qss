@@ -357,6 +357,12 @@ QFrame#collapsibleBody {
     background-color: #FFFFFF;
 }
 
+QFrame#pipelineNode {
+    border: 1px solid #C5CDD8;
+    border-radius: 6px;
+    background-color: #FFFFFF;
+}
+
 QToolBox::tab {
     background-color: #EEF1F6;
     border: 1px solid #C5CDD8;

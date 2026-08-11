@@ -243,16 +243,17 @@ class DatabaseSetupDialog(QDialog):
 
         intro = QLabel(
             "Build the local AMCSD diffraction database used for phase search.\n"
-            "Automatic setup downloads the official AMCSD archives, imports them, "
-            "and builds the search index."
+            "Automatic setup downloads the AMCSD archives, imports DIF patterns, "
+            "and builds the search index.\n"
+            "Patterns come from DIF. CIF is optional and only used for structure viewing."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
-        self.step_dif = _StepRow(1, "AMCSD DIF data")
-        self.step_db = _StepRow(2, "Import into local database")
+        self.step_dif = _StepRow(1, "Download AMCSD DIF data (required for patterns)")
+        self.step_db = _StepRow(2, "Import DIF into local database")
         self.step_index = _StepRow(3, "Build search index")
-        self.step_cif = _StepRow(4, "CIF archive (optional)")
+        self.step_cif = _StepRow(4, "Download CIF archive (optional — structure viewing only)")
         for row in (self.step_dif, self.step_db, self.step_index, self.step_cif):
             layout.addWidget(row)
 
@@ -273,6 +274,10 @@ class DatabaseSetupDialog(QDialog):
 
         self.include_cif = QCheckBox("Also download CIF archive (structure viewing)")
         self.include_cif.setChecked(True)
+        self.include_cif.setToolTip(
+            "Downloads cif.zip for viewing crystal structures by AMCSD id.\n"
+            "Does not calculate diffraction patterns — those come from DIF data."
+        )
         layout.addWidget(self.include_cif)
 
         btn_row = QHBoxLayout()
