@@ -360,6 +360,14 @@ class LocalDatabaseTab(QWidget):
         )
         left_col.addWidget(find_dupes_btn)
 
+        dedupe_patterns_btn = QPushButton("Remove Redundant Cu Patterns")
+        dedupe_patterns_btn.clicked.connect(self.remove_redundant_cu_patterns)
+        dedupe_patterns_btn.setToolTip(
+            "Keep one Cu Kα pattern per mineral (drops legacy 1.541838 copies "
+            "when a 1.5406 pattern also exists)"
+        )
+        right_col.addWidget(dedupe_patterns_btn)
+
         grid.addLayout(left_col)
         grid.addLayout(right_col)
         adv_layout.addLayout(grid)
@@ -1539,6 +1547,44 @@ This approach is much more efficient and provides the same accuracy!
             self.status_label.setText(
                 f"Found {report['group_count']} duplicate group(s)"
             )
+
+    def remove_redundant_cu_patterns(self):
+        """Keep one Cu Kα pattern per mineral; drop legacy wavelength copies."""
+        reply = QMessageBox.question(
+            self,
+            "Remove Redundant Cu Patterns?",
+            "Each mineral only needs one Cu Kα reference pattern.\n\n"
+            "This removes extra copies (usually legacy 1.541838 Å rows when a "
+            "1.5406 Å pattern already exists).\n\n"
+            "Rebuild the search index afterward if you use Phases search.\n\n"
+            "Continue?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        self.status_label.setText("Removing redundant Cu patterns…")
+        QApplication.processEvents()
+        try:
+            stats = self.db_manager.dedupe_cu_kalpha_patterns()
+        except Exception as e:
+            QMessageBox.critical(self, "Cleanup Failed", str(e))
+            self.status_label.setText("Pattern cleanup failed")
+            return
+
+        removed = stats.get("patterns_removed", 0)
+        kept = stats.get("patterns_kept", 0)
+        QMessageBox.information(
+            self,
+            "Pattern Cleanup Complete",
+            f"Minerals checked: {stats.get('minerals_checked', 0):,}\n"
+            f"Patterns kept: {kept:,}\n"
+            f"Patterns removed: {removed:,}\n\n"
+            "Consider rebuilding the search index (click Index or Advanced).",
+        )
+        self.update_database_stats()
+        self.status_label.setText(f"Removed {removed:,} redundant Cu pattern(s)")
     
     def recalculate_all_patterns(self):
         """Recalculate all existing diffraction patterns with improved intensity calculations"""

@@ -42,6 +42,13 @@ _READ_CONNECTIONS = threading.local()
 
 _DB_INSTANCES: Dict[str, "LocalCIFDatabase"] = {}
 
+# Cu Kα band used when deciding whether a mineral already has a stored pattern.
+# AMCSD DIF historically stores 1.541838; modern imports use 1.5406. Only one
+# Cu reference pattern per mineral is needed — other λ are converted on read.
+CU_KALPHA_WAVELENGTH = 1.5406
+CU_KALPHA_WAVELENGTH_MIN = 1.5400
+CU_KALPHA_WAVELENGTH_MAX = 1.5420
+
 
 def get_local_database(db_path: str = None) -> "LocalCIFDatabase":
     """
@@ -978,11 +985,12 @@ class LocalCIFDatabase:
                         VALUES (?, ?, ?)
                     ''', (mineral_id, element, count))
             
-            # Check if pattern already exists
+            # One Cu Kα reference pattern per mineral is enough (1.5406 or
+            # legacy 1.541838). Skip if any pattern in that band already exists.
             cursor.execute('''
                 SELECT id FROM diffraction_patterns 
-                WHERE mineral_id = ? AND wavelength = ?
-            ''', (mineral_id, dif_data['wavelength']))
+                WHERE mineral_id = ? AND wavelength BETWEEN ? AND ?
+            ''', (mineral_id, CU_KALPHA_WAVELENGTH_MIN, CU_KALPHA_WAVELENGTH_MAX))
             
             if cursor.fetchone():
                 conn.commit()
@@ -1207,11 +1215,11 @@ class LocalCIFDatabase:
                     cursor.execute('UPDATE minerals SET rir = ? WHERE id = ?',
                                    (dif_data['rir'], mineral_id))
             
-            # Check if pattern already exists
+            # One Cu Kα reference pattern per mineral is enough
             cursor.execute('''
                 SELECT id FROM diffraction_patterns 
-                WHERE mineral_id = ? AND wavelength = ?
-            ''', (mineral_id, dif_data['wavelength']))
+                WHERE mineral_id = ? AND wavelength BETWEEN ? AND ?
+            ''', (mineral_id, CU_KALPHA_WAVELENGTH_MIN, CU_KALPHA_WAVELENGTH_MAX))
             
             if cursor.fetchone():
                 print(f"Diffraction pattern already exists for {dif_data['mineral_name']}")
@@ -1828,8 +1836,7 @@ class LocalCIFDatabase:
         try:
             cursor = self._read_connection().cursor()
 
-            # Prefer AMCSD_DIF over other calculation methods, and take the
-            # mineral metadata in the same round trip
+            # Prefer modern DIF_import (1.5406), then legacy AMCSD_DIF (1.541838)
             cursor.execute('''
                 SELECT m.mineral_name, m.chemical_formula, m.space_group,
                        m.cell_a, m.cell_b, m.cell_c,
@@ -1837,18 +1844,20 @@ class LocalCIFDatabase:
                        dp.two_theta, dp.intensities, dp.d_spacings, dp.wavelength
                 FROM minerals m
                 JOIN diffraction_patterns dp ON dp.mineral_id = m.id
-                WHERE m.id = ? AND (dp.wavelength BETWEEN 1.5400 AND 1.5420)
+                WHERE m.id = ? AND (dp.wavelength BETWEEN ? AND ?)
                 ORDER BY 
                     CASE dp.calculation_method 
-                        WHEN 'AMCSD_DIF' THEN 1
-                        WHEN 'pymatgen' THEN 2
-                        ELSE 3
+                        WHEN 'DIF_import' THEN 1
+                        WHEN 'AMCSD_DIF' THEN 2
+                        WHEN 'pymatgen' THEN 3
+                        ELSE 4
                     END,
-                    dp.wavelength DESC,
+                    ABS(dp.wavelength - ?) ASC,
                     COALESCE(dp.max_two_theta, 90.0) DESC, 
                     COALESCE(dp.min_d_spacing, 0.5) ASC
                 LIMIT 1
-            ''', (mineral_id,))
+            ''', (mineral_id, CU_KALPHA_WAVELENGTH_MIN, CU_KALPHA_WAVELENGTH_MAX,
+                  CU_KALPHA_WAVELENGTH))
 
             result = cursor.fetchone()
 
@@ -2464,4 +2473,63 @@ class LocalCIFDatabase:
         deleted = cursor.rowcount
         conn.commit()
         conn.close()
+        clear_pattern_cache()
         return max(0, deleted)
+
+    def dedupe_cu_kalpha_patterns(self) -> Dict[str, int]:
+        """
+        Keep one Cu Kα reference pattern per mineral; delete the extras.
+
+        Prefer ``DIF_import`` near 1.5406 Å, then legacy ``AMCSD_DIF``
+        (1.541838 Å). Other wavelengths outside the Cu band are left alone.
+        """
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, mineral_id, wavelength, calculation_method
+            FROM diffraction_patterns
+            WHERE wavelength BETWEEN ? AND ?
+            ORDER BY mineral_id,
+                     CASE calculation_method
+                         WHEN 'DIF_import' THEN 1
+                         WHEN 'AMCSD_DIF' THEN 2
+                         WHEN 'pymatgen' THEN 3
+                         ELSE 4
+                     END,
+                     ABS(wavelength - ?) ASC,
+                     id DESC
+            """,
+            (CU_KALPHA_WAVELENGTH_MIN, CU_KALPHA_WAVELENGTH_MAX, CU_KALPHA_WAVELENGTH),
+        )
+        rows = cursor.fetchall()
+        keep_ids = set()
+        delete_ids = []
+        seen_minerals = set()
+        for pattern_id, mineral_id, _wl, _method in rows:
+            if mineral_id in seen_minerals:
+                delete_ids.append(pattern_id)
+            else:
+                seen_minerals.add(mineral_id)
+                keep_ids.add(pattern_id)
+
+        deleted = 0
+        if delete_ids:
+            # Chunk deletes for SQLite variable limits
+            chunk = 500
+            for i in range(0, len(delete_ids), chunk):
+                batch = delete_ids[i : i + chunk]
+                placeholders = ",".join("?" * len(batch))
+                cursor.execute(
+                    f"DELETE FROM diffraction_patterns WHERE id IN ({placeholders})",
+                    batch,
+                )
+                deleted += cursor.rowcount
+            conn.commit()
+        conn.close()
+        clear_pattern_cache()
+        return {
+            "minerals_checked": len(seen_minerals),
+            "patterns_kept": len(keep_ids),
+            "patterns_removed": deleted,
+        }
