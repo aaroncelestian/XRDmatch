@@ -329,7 +329,13 @@ def phase_widths(two_theta: np.ndarray, instrument: dict, sample: dict,
     if extra is not None:
         gamma_l = gamma_l + np.asarray(extra, dtype=float)
 
-    return tch_mix(gamma_g, gamma_l)
+    # A Bragg peak broader than this has left the crystalline regime the
+    # sample terms are meant for; letting FWHM run to tens of degrees (e.g.
+    # microstrain pinned at its upper bound) makes the profile arrays huge and
+    # can send the trust-region solve into non-finite Jacobians.
+    MAX_PEAK_FWHM = 5.0
+    gamma, eta = tch_mix(gamma_g, gamma_l)
+    return np.minimum(gamma, MAX_PEAK_FWHM), eta
 
 
 def size_from_fwhm(two_theta: float, fwhm: float, wavelength: float) -> float:

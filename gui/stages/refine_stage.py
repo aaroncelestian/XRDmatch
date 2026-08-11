@@ -13,8 +13,8 @@ import numpy as np
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton, QSpinBox,
-    QVBoxLayout, QWidget,
+    QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox, QProgressBar,
+    QPushButton, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from utils import kalpha_filter as kalpha
@@ -53,8 +53,19 @@ class RefineStage(QWidget):
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 4, 0, 0)
-        layout.setSpacing(8)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        container = QWidget()
+        col = QVBoxLayout(container)
+        col.setContentsMargins(0, 4, 4, 4)
+        col.setSpacing(8)
 
         title = QLabel("Run & defaults")
         title.setStyleSheet("font-weight: 600; font-size: 14px;")
@@ -62,28 +73,26 @@ class RefineStage(QWidget):
             "Run settings and defaults for every phase. Override one phase at a "
             "time in the Phases tab on the right."
         )
-        layout.addWidget(title)
-
-        layout.addLayout(self._build_run_row())
+        col.addWidget(title)
+        col.addWidget(self._build_run_section())
 
         self.progress = QProgressBar()
         self.progress.setVisible(False)
-        layout.addWidget(self.progress)
+        col.addWidget(self.progress)
 
         self.status = QLabel("Select matched phases in the Phases tab, then refine.")
         self.status.setObjectName("mutedLabel")
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        col.addWidget(self.status)
 
-        columns = QHBoxLayout()
-        columns.setSpacing(8)
-        for column in (
-            self._build_global_group(),
-            self._build_phase_group(),
-            self._build_side_column(),
-        ):
-            columns.addWidget(column, 1, Qt.AlignTop)
-        layout.addLayout(columns, 1)
+        col.addWidget(self._build_global_group())
+        col.addWidget(self._build_phase_group())
+        col.addWidget(self._build_range_group())
+        col.addWidget(self._build_export_group())
+        col.addStretch(1)
+
+        scroll.setWidget(container)
+        layout.addWidget(scroll, 1)
 
         self.intensity_model.currentIndexChanged.connect(self._on_intensity_model_changed)
         self.refine_harmonics.toggled.connect(self._on_intensity_model_changed)
@@ -92,21 +101,28 @@ class RefineStage(QWidget):
         self.refine_intensities.toggled.connect(self._on_pawley_toggled)
         self._on_pawley_toggled()
 
-    def _build_run_row(self):
-        """The run button and the settings that qualify a whole run."""
-        row = QHBoxLayout()
-        row.setSpacing(8)
+    def _build_run_section(self):
+        """Primary run action and the settings that qualify a whole run."""
+        section = QWidget()
+        layout = QVBoxLayout(section)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
 
-        self.refine_btn = QPushButton("Run Le Bail Refinement")
+        self.refine_btn = QPushButton("Run Le Bail")
         self.refine_btn.setObjectName("primaryButton")
+        self.refine_btn.setMinimumHeight(32)
         self.refine_btn.clicked.connect(self.run_lebail)
-        row.addWidget(self.refine_btn)
+        layout.addWidget(self.refine_btn)
+
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(6)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
 
         self.max_iter = no_wheel(QSpinBox())
         self.max_iter.setRange(3, 50)
         self.max_iter.setValue(10)
-        row.addWidget(self._muted("Max iterations:"))
-        row.addWidget(compact(self.max_iter, 70))
+        form.addRow(self._muted("Max iterations:"), compact(self.max_iter, 70))
 
         self.fwhm = no_wheel(QDoubleSpinBox())
         self.fwhm.setRange(0.005, 1.0)
@@ -114,12 +130,12 @@ class RefineStage(QWidget):
         self.fwhm.setSingleStep(0.005)
         self.fwhm.setValue(0.1)
         self.fwhm.setSuffix("°")
-        row.addWidget(self._muted("Initial FWHM:"))
-        row.addWidget(compact(self.fwhm, 90))
+        form.addRow(self._muted("Initial FWHM:"), compact(self.fwhm, 90))
 
-        self.intensity_model = QComboBox()
+        self.intensity_model = no_wheel(QComboBox())
         self.intensity_model.addItem("Reference intensities (quantitative)", "fixed")
         self.intensity_model.addItem("Le Bail extraction (profile only)", "extract")
+        self.intensity_model.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.intensity_model.setToolTip(
             "Reference intensities: calculated intensities stay tied to the reference "
             "pattern and one scale per phase is refined. Weight percents, absorption, "
@@ -128,10 +144,9 @@ class RefineStage(QWidget):
             "pattern. It gives the best profile and cell fit, but it absorbs the scale "
             "factor, so nothing is left to quantify with."
         )
-        row.addWidget(self._muted("Intensity model:"))
-        row.addWidget(compact(self.intensity_model, 300))
-        row.addStretch()
-        return row
+        form.addRow(self._muted("Intensity model:"), self.intensity_model)
+        layout.addLayout(form)
+        return section
 
     @staticmethod
     def _muted(text: str) -> QLabel:
@@ -237,7 +252,6 @@ class RefineStage(QWidget):
             "with it off."
         )
         glob_form.addRow(self.fit_peaks_only)
-        return group
 
         self.refine_background = QCheckBox("Refine polynomial background")
         self.refine_background.setChecked(True)
@@ -255,7 +269,7 @@ class RefineStage(QWidget):
         )
         glob_form.addRow(self.refine_background)
 
-        self.background_order = QSpinBox()
+        self.background_order = no_wheel(QSpinBox())
         self.background_order.setRange(0, 8)
         self.background_order.setValue(3)
         self.background_order.setToolTip(
@@ -263,14 +277,18 @@ class RefineStage(QWidget):
             "higher orders can start to eat into broad peaks."
         )
         self.background_order_label = QLabel("Background order:")
-        glob_form.addRow(self.background_order_label, self.background_order)
+        glob_form.addRow(self.background_order_label, compact(self.background_order, 70))
 
-        toolbox.addItem(glob, "Global parameters")
+        self.refine_background.toggled.connect(self._on_background_toggled)
+        self._on_background_toggled()
+        return group
 
     def _build_alpha2_row(self):
         """Whether each reflection is one line or a doublet."""
-        row = QHBoxLayout()
-        row.setSpacing(6)
+        wrap = QWidget()
+        layout = QVBoxLayout(wrap)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
 
         self.model_alpha2 = QCheckBox("Model Kα2 satellites")
         self.model_alpha2.setChecked(False)
@@ -289,8 +307,11 @@ class RefineStage(QWidget):
             "With satellites modelled the pattern wavelength should be Kα1, not "
             "the doublet average."
         )
-        row.addWidget(self.model_alpha2)
+        layout.addWidget(self.model_alpha2)
 
+        ratio_row = QHBoxLayout()
+        ratio_row.setContentsMargins(0, 0, 0, 0)
+        ratio_row.setSpacing(6)
         self.alpha2_ratio = no_wheel(QDoubleSpinBox())
         self.alpha2_ratio.setRange(0.0, 0.6)
         self.alpha2_ratio.setDecimals(2)
@@ -301,23 +322,23 @@ class RefineStage(QWidget):
             "probabilities put it at 0.50; a lower value fits data whose "
             "satellites were partly removed."
         )
-        row.addWidget(self._muted("Kα2/Kα1:"))
-        row.addWidget(compact(self.alpha2_ratio, 70))
-
+        ratio_row.addWidget(self._muted("Kα2/Kα1:"))
+        ratio_row.addWidget(compact(self.alpha2_ratio, 70))
         self.refine_alpha2 = QCheckBox("refine")
         self.refine_alpha2.setToolTip(
             "Refine the ratio against the whole pattern. Worth one run as a "
             "diagnostic: a value that settles near 0.5 confirms the doublet is "
             "there, and one that goes to zero says it is not."
         )
-        row.addWidget(self.refine_alpha2)
-        row.addStretch()
+        ratio_row.addWidget(self.refine_alpha2)
+        ratio_row.addStretch()
+        layout.addLayout(ratio_row)
 
         self.model_alpha2.toggled.connect(self.alpha2_ratio.setEnabled)
         self.model_alpha2.toggled.connect(self.refine_alpha2.setEnabled)
         self.alpha2_ratio.setEnabled(False)
         self.refine_alpha2.setEnabled(False)
-        return row
+        return wrap
 
     @restores_focus
     def seed_profile_from_peak(self):
@@ -451,16 +472,6 @@ class RefineStage(QWidget):
         phase_form.addRow(self.max_scale_label, compact(self.max_scale, 90))
         return group
 
-    def _build_side_column(self):
-        """The window a run fits over, and what leaves the program after it."""
-        column = QWidget()
-        column_layout = QVBoxLayout(column)
-        column_layout.setContentsMargins(0, 0, 0, 0)
-        column_layout.setSpacing(8)
-        column_layout.addWidget(self._build_range_group())
-        column_layout.addWidget(self._build_export_group())
-        return column
-
     def _build_range_group(self):
         group, adv_form = self._section("Fitted range")
 
@@ -478,39 +489,39 @@ class RefineStage(QWidget):
         adv_form.addRow("Max 2θ:", compact(self.max_2th, 90))
         return group
 
-        self.refine_background.toggled.connect(self._on_background_toggled)
-        self._on_background_toggled()
-
     def _build_export_group(self):
         group, export_form = self._section("Export")
 
-        plot_row = QHBoxLayout()
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(6)
+
         self.export_png = QPushButton("PNG")
         self.export_png.setToolTip("Save the plot as a raster image.")
         self.export_png.clicked.connect(lambda: self.export_plot("png"))
-        plot_row.addWidget(self.export_png)
+        grid.addWidget(self.export_png, 0, 0)
+
         self.export_pdf = QPushButton("PDF")
         self.export_pdf.setToolTip("Save the plot as a vector figure.")
         self.export_pdf.clicked.connect(lambda: self.export_plot("pdf"))
-        plot_row.addWidget(self.export_pdf)
-        export_form.addRow("Plot:", plot_row)
+        grid.addWidget(self.export_pdf, 0, 1)
 
-        data_row = QHBoxLayout()
         self.export_csv = QPushButton("Results table")
         self.export_csv.setToolTip(
             "Write the per-phase results as CSV, under the statistics that "
             "qualify them."
         )
         self.export_csv.clicked.connect(self.export_csv_data)
-        data_row.addWidget(self.export_csv)
+        grid.addWidget(self.export_csv, 1, 0)
+
         self.export_pattern_btn = QPushButton("Pattern data")
         self.export_pattern_btn.setToolTip(
             "Write the pattern point by point as CSV: observed, and the "
             "calculated and difference curves once a refinement has run."
         )
         self.export_pattern_btn.clicked.connect(self.export_pattern_csv)
-        data_row.addWidget(self.export_pattern_btn)
-        export_form.addRow("Data:", data_row)
+        grid.addWidget(self.export_pattern_btn, 1, 1)
+        export_form.addRow(grid)
 
         self.dpi = no_wheel(QSpinBox())
         self.dpi.setRange(72, 600)

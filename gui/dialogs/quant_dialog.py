@@ -35,10 +35,9 @@ class QuantDialog(QDialog):
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(2)
 
-        # RefineStage expects a "workspace" with plot + status helpers — use
-        # self. It is built here but shown in the parameters window, which is
-        # where every refinement control lives.
-        self.refine_stage = RefineStage(session, self)
+        # RefineStage lives in RefinementDetailsDialog (Parameters). Access it
+        # via the refine_stage property, which creates that dialog on demand.
+        self._details_dialog = None
 
         body = QWidget()
         body_layout = QVBoxLayout(body)
@@ -88,8 +87,6 @@ class QuantDialog(QDialog):
 
         root.addWidget(body)
 
-        self._details_dialog = None
-
         session.refinement_changed.connect(self.refresh_plot)
         session.matches_changed.connect(self._on_phases_changed)
         session.pattern_changed.connect(self._on_phases_changed)
@@ -102,9 +99,7 @@ class QuantDialog(QDialog):
 
     def _ensure_details(self):
         if self._details_dialog is None:
-            self._details_dialog = RefinementDetailsDialog(
-                self.session, self, refine_panel=self.refine_stage
-            )
+            self._details_dialog = RefinementDetailsDialog(self.session, self)
             # Closing the parameter window should come back here, not to the
             # main window behind it
             self._details_dialog.finished.connect(lambda _result: hold_focus(self))

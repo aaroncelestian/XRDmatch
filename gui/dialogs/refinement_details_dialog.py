@@ -55,8 +55,8 @@ class RefinementDetailsDialog(QDialog):
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.addWidget(self.refine_stage)
-        left.setMinimumWidth(300)
-        left.setMaximumWidth(440)
+        left.setMinimumWidth(340)
+        left.setMaximumWidth(520)
         splitter.addWidget(left)
 
         right = QWidget()
@@ -98,7 +98,7 @@ class RefinementDetailsDialog(QDialog):
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([360, 820])
+        splitter.setSizes([400, 780])
         root.addWidget(splitter)
 
         session.refinement_changed.connect(self.refresh)

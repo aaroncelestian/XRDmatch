@@ -478,6 +478,20 @@ class LeBailRefinement:
         except Exception:
             return False
 
+    def _restore_history_state(self, history_index: int):
+        """Roll parameters back to a kept cycle and drop later history."""
+        if history_index < 0 or history_index >= len(self.refinement_history):
+            return
+        kept = self.refinement_history[history_index]
+        saved = kept.get('parameters') or []
+        for phase, params in zip(self.phases, saved):
+            phase['parameters'] = copy.deepcopy(params)
+        globals_ = kept.get('global_parameters')
+        if globals_:
+            self.global_parameters = copy.deepcopy(globals_)
+        self.refinement_history = self.refinement_history[: history_index + 1]
+        self._refresh_extracted()
+
     def _report_progress(self, **payload):
         """Hand a caller a snapshot of where the refinement has got to."""
         if self.progress_callback is None:
@@ -669,6 +683,9 @@ class LeBailRefinement:
         # Initialize refinement
         self.refinement_history = []
         previous_rwp = float('inf')
+        best_rwp = float('inf')
+        best_history_index = -1
+        rising_streak = 0
         rwp_change = float('inf')
         cancelled = False
 
@@ -728,9 +745,14 @@ class LeBailRefinement:
                     'stage': 1,
                     'r_factors': r_factors.copy(),
                     'parameters': copy.deepcopy([p['parameters'] for p in self.phases]),
+                    'global_parameters': copy.deepcopy(self.global_parameters),
                     'calculated_pattern': calculated_pattern.copy()
                 }
                 self.refinement_history.append(iteration_result)
+                current_rwp = float(r_factors['Rwp'])
+                if current_rwp + 1e-9 < best_rwp:
+                    best_rwp = current_rwp
+                    best_history_index = len(self.refinement_history) - 1
                 self._report_progress(
                     phase_of_work='cycle', stage=1, iteration=iteration + 1,
                     total_iterations=total_cycles, r_factors=r_factors.copy(),
@@ -798,6 +820,7 @@ class LeBailRefinement:
                 'mode': self.mode,
                 'r_factors': r_factors.copy(),
                 'parameters': copy.deepcopy([p['parameters'] for p in self.phases]),
+                'global_parameters': copy.deepcopy(self.global_parameters),
                 'calculated_pattern': calculated_pattern.copy()
             }
             self.refinement_history.append(iteration_result)
@@ -820,7 +843,28 @@ class LeBailRefinement:
             if rwp_change < convergence_threshold:
                 self._log(f"Converged after {iteration + 1} iterations (ΔRwp = {rwp_change:.6f})")
                 break
-                
+
+            # Profile stage can run away (microstrain to the bound, Rwp climbing).
+            # Stop before another least_squares step on a collapsed model, and
+            # roll back to the best cycle kept so far.
+            current_rwp = float(r_factors['Rwp'])
+            if current_rwp + 1e-9 < best_rwp:
+                best_rwp = current_rwp
+                best_history_index = len(self.refinement_history) - 1
+                rising_streak = 0
+            elif previous_rwp < float('inf') and current_rwp > previous_rwp * 1.15:
+                rising_streak += 1
+                if rising_streak >= 2 and best_history_index >= 0:
+                    self._log(
+                        f"Rwp rising for {rising_streak} cycles "
+                        f"({previous_rwp:.3f} → {current_rwp:.3f}%); "
+                        f"keeping best cycle (Rwp={best_rwp:.3f}%)"
+                    )
+                    self._restore_history_state(best_history_index)
+                    break
+            else:
+                rising_streak = 0
+
             previous_rwp = r_factors['Rwp']
 
         if cancelled:
@@ -966,7 +1010,9 @@ class LeBailRefinement:
 
         saved = {name: self.global_parameters[name] for name in names}
         observed = self.experimental_data['intensity']
-        errors = self.experimental_data['errors']
+        errors = np.maximum(
+            np.asarray(self.experimental_data['errors'], dtype=float), 1e-12
+        )
         lower = np.array([b[0] for b in bounds], dtype=float)
         upper = np.array([b[1] for b in bounds], dtype=float)
 
@@ -1007,14 +1053,15 @@ class LeBailRefinement:
                 vector = best_point
                 self._global_scan_pass = scan_pass + 1
 
+            x0 = self._interior_point(np.asarray(vector, dtype=float), lower, upper)
             result = least_squares(
-                residuals, np.asarray(vector, dtype=float),
-                bounds=(lower, upper), method='trf',
+                residuals, x0, bounds=(lower, upper), method='trf',
                 x_scale=np.maximum(upper - lower, 1e-8),
                 diff_step=1e-4, ftol=1e-10, xtol=1e-10, gtol=1e-8,
                 max_nfev=80,
             )
-            best = result.x if chi2(result.x) <= chi2(vector) else vector
+            candidate = result.x if np.all(np.isfinite(result.x)) else vector
+            best = candidate if chi2(candidate) <= chi2(vector) else vector
             for name, value in zip(names, best):
                 self.global_parameters[name] = float(value)
             message = (
@@ -1252,10 +1299,15 @@ class LeBailRefinement:
                              other_pattern: np.ndarray) -> np.ndarray:
         """least_squares on one disjoint subset of the free parameters."""
         observed = self.experimental_data['intensity']
-        errors = self.experimental_data['errors']
-        x0 = working[group]
+        errors = np.maximum(
+            np.asarray(self.experimental_data['errors'], dtype=float), 1e-12
+        )
+        x0 = np.asarray(working[group], dtype=float)
         lower = np.array([param_bounds[i][0] for i in group], dtype=float)
         upper = np.array([param_bounds[i][1] for i in group], dtype=float)
+        # Degenerate bounds leave TRF with nothing to differentiate
+        if not np.any(upper - lower > 1e-14):
+            return working.copy()
         names = [param_names[i] for i in group]
         max_nfev = 30 if self.mode == 'trial' else 80
         ftol = 1e-4 if self.mode == 'trial' else 1e-10
@@ -1274,14 +1326,23 @@ class LeBailRefinement:
         if names and all(self._is_position_param(name) for name in names):
             x0 = self._bracket_cell(residuals, x0, lower, upper, names)
 
-        result = least_squares(
-            residuals, x0, bounds=(lower, upper), method='trf',
-            x_scale=np.maximum(upper - lower, 1e-8),
-            diff_step=1e-4, ftol=ftol, xtol=ftol, gtol=1e-8,
-            max_nfev=max_nfev,
-        )
+        x0 = self._interior_point(x0, lower, upper)
+        try:
+            result = least_squares(
+                residuals, x0, bounds=(lower, upper), method='trf',
+                x_scale=np.maximum(upper - lower, 1e-8),
+                diff_step=1e-4, ftol=ftol, xtol=ftol, gtol=1e-8,
+                max_nfev=max_nfev,
+            )
+            solved = result.x
+        except Exception as e:
+            self._log(f"  Parameter group fit failed ({', '.join(names)}): {e}")
+            return working.copy()
+        if not np.all(np.isfinite(solved)):
+            self._log("  Parameter group fit returned non-finite values; keeping prior")
+            return working.copy()
         updated = working.copy()
-        updated[group] = result.x
+        updated[group] = solved
         return updated
 
     def _bracket_cell(self, residuals, x0: np.ndarray, lower: np.ndarray,
@@ -1323,11 +1384,13 @@ class LeBailRefinement:
                     best_x, best_value = trial, value
         return best_x
             
-    def _create_parameter_vector(self, params: Dict) -> Tuple[np.ndarray, List, List]:
+    def _create_parameter_vector(self, params: Dict, log: bool = True
+                                 ) -> Tuple[np.ndarray, List, List]:
         """Create parameter vector for optimization"""
         param_vector = []
         param_bounds = []
         param_names = []
+        note = self._log if log else (lambda *_a, **_k: None)
         
         is_pawley = params.get('refine_intensities', False)
         use_scaled = self._uses_fixed_intensities(params)
@@ -1345,10 +1408,10 @@ class LeBailRefinement:
             upper = max(params.get('max_scale_bound', 10.0), 20.0 * max(initial_scale, 1e-3))
             param_bounds.append((0.0, upper))
             param_names.append('scale_factor')
-            self._log(f"  Scale bounds: 0 - {upper:.3f} (initial: {initial_scale:.4g})")
+            note(f"  Scale bounds: 0 - {upper:.3f} (initial: {initial_scale:.4g})")
         elif params.get('refine_scale', True):
             absorbed = "the Pawley solve" if is_pawley else "Le Bail intensity extraction"
-            self._log(f"  Scale factor: not refinable, absorbed by {absorbed}")
+            note(f"  Scale factor: not refinable, absorbed by {absorbed}")
             
         # Sample broadening. Bounds follow the range a diffractometer can
         # actually resolve: below 0.01 um the peaks are too broad to refine
@@ -1363,7 +1426,7 @@ class LeBailRefinement:
                 param_bounds.append((0.0, 50000.0))
                 param_names.append('microstrain')
             if 'crystallite_size' in param_names or 'microstrain' in param_names:
-                self._log(
+                note(
                     f"  Sample broadening: size={params.get('crystallite_size', 1.0):.4g} um, "
                     f"microstrain={params.get('microstrain', 1000.0):.4g}"
                 )
@@ -1438,7 +1501,7 @@ class LeBailRefinement:
                         break
                 else:
                     labels.append(name)
-            self._log("  Cell parameters free: " + ", ".join(labels))
+            note("  Cell parameters free: " + ", ".join(labels))
 
         return np.array(param_vector), param_bounds, param_names
 
@@ -2149,7 +2212,10 @@ class LeBailRefinement:
         rwp = np.sqrt(rwp_num / rwp_den) if rwp_den > 0 else float('inf')
 
         n_obs = len(obs)
-        n_param = sum(len(self._create_parameter_vector(p['parameters'])[0]) for p in self.phases)
+        n_param = sum(
+            len(self._create_parameter_vector(p['parameters'], log=False)[0])
+            for p in self.phases
+        )
         r_exp = np.sqrt((n_obs - n_param) / rwp_den) if rwp_den > 0 and n_obs > n_param else float('inf')
 
         gof = rwp / r_exp if r_exp > 0 and not np.isinf(r_exp) else float('inf')
@@ -2248,9 +2314,28 @@ class LeBailRefinement:
 
     def _fitted_residual(self, residual: np.ndarray) -> np.ndarray:
         """The part of the residual the optimizer is being asked to minimise."""
-        if self._fit_mask is None:
-            return residual
-        return residual[self._fit_mask]
+        if self._fit_mask is not None:
+            residual = residual[self._fit_mask]
+        # Non-finite values in the residual send scipy's TRF SVD into native
+        # code with a singular (or NaN) matrix; on macOS Accelerate that has
+        # been seen to segfault rather than raise.
+        residual = np.asarray(residual, dtype=float)
+        if not np.all(np.isfinite(residual)):
+            residual = np.nan_to_num(residual, nan=1e6, posinf=1e6, neginf=-1e6)
+        return residual
+
+    @staticmethod
+    def _interior_point(x0: np.ndarray, lower: np.ndarray,
+                        upper: np.ndarray) -> np.ndarray:
+        """Nudge a start point off the bound faces so TRF's finite differences stay defined."""
+        x0 = np.asarray(x0, dtype=float).copy()
+        span = np.maximum(upper - lower, 1e-12)
+        eps = np.minimum(1e-8 * span, 0.25 * span)
+        at_low = x0 <= lower + 1e-15 * span
+        at_high = x0 >= upper - 1e-15 * span
+        x0[at_low] = lower[at_low] + eps[at_low]
+        x0[at_high] = upper[at_high] - eps[at_high]
+        return np.clip(x0, lower, upper)
 
     def _peak_region_rwp(self, calc: np.ndarray) -> float:
         """Rwp over the peaks alone, with the empty stretches left out."""

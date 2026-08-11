@@ -121,10 +121,10 @@ class RefinementProgressDialog(QDialog):
         buttons.addWidget(self.close_btn)
         root.addLayout(buttons)
 
-        worker.progressed.connect(self.on_progress)
-        worker.logged.connect(self.on_log)
-        worker.finished_ok.connect(self.on_finished)
-        worker.failed.connect(self.on_failed)
+        worker.progressed.connect(self.on_progress, Qt.QueuedConnection)
+        worker.logged.connect(self.on_log, Qt.QueuedConnection)
+        worker.finished_ok.connect(self.on_finished, Qt.QueuedConnection)
+        worker.failed.connect(self.on_failed, Qt.QueuedConnection)
 
         self._draw()
         # The worker has to start once the dialog's event loop is running,
@@ -168,6 +168,10 @@ class RefinementProgressDialog(QDialog):
         if factors.get("Rwp") is not None:
             self._rwp_trace.append((iteration, float(factors["Rwp"])))
         calculated = payload.get("calculated_pattern")
+        if calculated is not None:
+            calculated = np.asarray(calculated, dtype=float).copy()
+            if not np.all(np.isfinite(calculated)):
+                calculated = None
         self._draw(calculated)
 
     def on_finished(self, results: dict):
@@ -249,7 +253,7 @@ class RefinementProgressDialog(QDialog):
         self.trace_ax.ticklabel_format(axis="y", useOffset=False, style="plain")
         self.trace_ax.yaxis.set_major_formatter(FormatStrFormatter("%.2f"))
 
-        self.figure.tight_layout()
+        self.figure.subplots_adjust(left=0.1, right=0.98, top=0.96, bottom=0.1, hspace=0.35)
         apply_plot_style(self.figure, mode, show_grid=display_settings.show_grid())
         self.canvas.draw_idle()
 
