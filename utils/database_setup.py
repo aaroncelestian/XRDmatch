@@ -161,7 +161,7 @@ def get_setup_status(db_manager=None, data_dir: Optional[Path] = None) -> SetupS
         cif_detail = f"Found cif.zip ({_format_size(cif.stat().st_size)})"
     else:
         cif_ready = False
-        cif_detail = "Optional — structure viewing only (not used for patterns)"
+        cif_detail = "Missing — needed for indexed reflections and mineral details"
 
     return SetupStatus(
         dif_path=dif,
@@ -312,6 +312,6 @@ def next_incomplete_step(status: SetupStatus, include_cif: bool = True) -> Tuple
     if include_cif and not status.cif_ready:
         return (
             4,
-            "Download the CIF archive for structure viewing (optional; does not add patterns).",
+            "Download the CIF archive (indexed reflections, mineral details).",
         )
     return (0, "Setup is complete. You can close this window.")

@@ -2354,3 +2354,114 @@ class LocalCIFDatabase:
         except Exception as e:
             print(f"Error getting wavelength distribution: {e}")
             return {}
+
+    def find_duplicate_minerals(self) -> Dict:
+        """
+        Find mineral rows that look like duplicates.
+
+        Groups by normalized AMCSD id (primary) and by ``cif_hash`` (secondary).
+        Same mineral name with different AMCSD ids is treated as distinct structures.
+        """
+        from collections import defaultdict
+        from utils.cif_repository import normalize_amcsd_id
+
+        empty = {
+            "by_amcsd_id": [],
+            "by_cif_hash": [],
+            "extra_row_count": 0,
+            "group_count": 0,
+        }
+        try:
+            conn = sqlite3.connect(self.db_path)
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT id, mineral_name, chemical_formula, space_group, amcsd_id, cif_hash
+                FROM minerals
+                ORDER BY id
+                """
+            )
+            rows = [dict(r) for r in cursor.fetchall()]
+            conn.close()
+        except Exception as e:
+            print(f"Error finding duplicates: {e}")
+            return empty
+
+        by_amcsd: Dict[str, list] = defaultdict(list)
+        by_hash: Dict[str, list] = defaultdict(list)
+        for row in rows:
+            norm = normalize_amcsd_id(row.get("amcsd_id"))
+            if norm:
+                by_amcsd[norm].append(row)
+            cif_hash = (row.get("cif_hash") or "").strip()
+            if cif_hash:
+                by_hash[cif_hash].append(row)
+
+        amcsd_groups = []
+        for key, group in sorted(by_amcsd.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            if len(group) < 2:
+                continue
+            amcsd_groups.append(
+                {
+                    "key": key,
+                    "reason": "amcsd_id",
+                    "count": len(group),
+                    "records": group,
+                    "keep_id": group[0]["id"],
+                    "extra_ids": [r["id"] for r in group[1:]],
+                }
+            )
+
+        # Hash groups that are not already covered by an AMCSD duplicate set
+        covered_ids = {r["id"] for g in amcsd_groups for r in g["records"]}
+        hash_groups = []
+        for key, group in sorted(by_hash.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            if len(group) < 2:
+                continue
+            if all(r["id"] in covered_ids for r in group):
+                continue
+            hash_groups.append(
+                {
+                    "key": key[:12] + "…",
+                    "reason": "cif_hash",
+                    "count": len(group),
+                    "records": group,
+                    "keep_id": group[0]["id"],
+                    "extra_ids": [r["id"] for r in group[1:]],
+                }
+            )
+
+        all_groups = amcsd_groups + hash_groups
+        extra = sum(len(g["extra_ids"]) for g in all_groups)
+        return {
+            "by_amcsd_id": amcsd_groups,
+            "by_cif_hash": hash_groups,
+            "extra_row_count": extra,
+            "group_count": len(all_groups),
+        }
+
+    def delete_minerals_by_ids(self, mineral_ids) -> int:
+        """Delete minerals and their related rows. Returns number deleted."""
+        ids = sorted({int(i) for i in mineral_ids if i is not None})
+        if not ids:
+            return 0
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        placeholders = ",".join("?" * len(ids))
+        cursor.execute(
+            f"DELETE FROM diffraction_patterns WHERE mineral_id IN ({placeholders})",
+            ids,
+        )
+        cursor.execute(
+            f"DELETE FROM mineral_elements WHERE mineral_id IN ({placeholders})",
+            ids,
+        )
+        cursor.execute(
+            f"DELETE FROM minerals WHERE id IN ({placeholders})",
+            ids,
+        )
+        deleted = cursor.rowcount
+        conn.commit()
+        conn.close()
+        return max(0, deleted)

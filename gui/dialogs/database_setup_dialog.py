@@ -245,15 +245,16 @@ class DatabaseSetupDialog(QDialog):
             "Build the local AMCSD diffraction database used for phase search.\n"
             "Automatic setup downloads the AMCSD archives, imports DIF patterns, "
             "and builds the search index.\n"
-            "Patterns come from DIF. CIF is optional and only used for structure viewing."
+            "DIF supplies the search patterns; CIF supplies indexed reflections "
+            "and mineral details."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
-        self.step_dif = _StepRow(1, "Download AMCSD DIF data (required for patterns)")
+        self.step_dif = _StepRow(1, "Download AMCSD DIF data (search patterns)")
         self.step_db = _StepRow(2, "Import DIF into local database")
         self.step_index = _StepRow(3, "Build search index")
-        self.step_cif = _StepRow(4, "Download CIF archive (optional — structure viewing only)")
+        self.step_cif = _StepRow(4, "Download CIF archive (indexed reflections + details)")
         for row in (self.step_dif, self.step_db, self.step_index, self.step_cif):
             layout.addWidget(row)
 
@@ -272,11 +273,11 @@ class DatabaseSetupDialog(QDialog):
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
 
-        self.include_cif = QCheckBox("Also download CIF archive (structure viewing)")
+        self.include_cif = QCheckBox("Also download CIF archive (indexed reflections + details)")
         self.include_cif.setChecked(True)
         self.include_cif.setToolTip(
-            "Downloads cif.zip for viewing crystal structures by AMCSD id.\n"
-            "Does not calculate diffraction patterns — those come from DIF data."
+            "Downloads cif.zip for indexed reflection lists used in matching/\n"
+            "refinement, plus mineral details by AMCSD id."
         )
         layout.addWidget(self.include_cif)
 

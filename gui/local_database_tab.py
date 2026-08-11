@@ -3,20 +3,26 @@ Local database management tab for CIF files
 """
 
 import os
+import shutil
+import webbrowser
 from pathlib import Path
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, 
                              QLabel, QTableWidget, QTableWidgetItem, QGroupBox,
                              QProgressBar, QTextEdit, QFileDialog, QMessageBox,
                              QSplitter, QLineEdit, QComboBox, QSpinBox, QRadioButton,
                              QDoubleSpinBox, QMenu, QApplication, QCheckBox, QFrame,
-                             QSizePolicy)
+                             QSizePolicy, QDialog)
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor
 from utils.local_database import LocalCIFDatabase
 from utils.cif_repository import get_cif_repository
 from utils.conditions import (AMBIENT_MAX_PRESSURE_GPA, AMBIENT_MAX_TEMPERATURE_K,
                               AMBIENT_MIN_TEMPERATURE_K, Conditions)
-from utils.database_setup import get_setup_status
+from utils.database_setup import (
+    AMCSD_DOWNLOAD_PAGE,
+    get_setup_status,
+    project_data_dir,
+)
 from gui.dialogs.cif_dialog import CifViewerDialog
 from gui.dialogs.database_setup_dialog import DatabaseSetupDialog
 from gui.widgets.section import CollapsibleSection
@@ -158,9 +164,9 @@ class CommonMineralsCalculationThread(QThread):
             self.calculation_complete.emit(0)
 
 class _PipelineNode(QFrame):
-    """Compact status chip; full detail lives in the hover tooltip."""
+    """Compact status chip; click runs ``on_click`` (details stay in the tooltip)."""
 
-    def __init__(self, title: str, parent=None):
+    def __init__(self, title: str, on_click=None, click_hint: str = "", parent=None):
         super().__init__(parent)
         self.setObjectName("pipelineNode")
         self.setFrameShape(QFrame.StyledPanel)
@@ -169,6 +175,8 @@ class _PipelineNode(QFrame):
         self._title = title
         self._detail = ""
         self._status_word = "Pending"
+        self._on_click = on_click
+        self._click_hint = click_hint or "Click to run this step."
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 6, 10, 6)
@@ -200,17 +208,12 @@ class _PipelineNode(QFrame):
         tip = f"{self._title} — {self._status_word}"
         if self._detail:
             tip = f"{tip}\n{self._detail}"
-        tip += "\n\nClick for details."
+        tip += f"\n\n{self._click_hint}"
         self.setToolTip(tip)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            body = self._detail or "No details yet."
-            QMessageBox.information(
-                self,
-                self._title,
-                f"{self._status_word}\n\n{body}",
-            )
+        if event.button() == Qt.LeftButton and self._on_click is not None:
+            self._on_click()
             event.accept()
             return
         super().mousePressEvent(event)
@@ -249,8 +252,9 @@ class LocalDatabaseTab(QWidget):
         layout.setSpacing(8)
 
         caption = QLabel(
-            "Download DIF + CIF → Import patterns → Build search index. "
-            "Hover or click a step for details. Patterns come from DIF; CIF is for viewing."
+            "Click a step: DIF/CIF open the AMCSD download page · "
+            "Import locates local archives · Index builds the search index.\n"
+            "DIF: search patterns. CIF: indexed reflections and mineral details."
         )
         caption.setObjectName("mutedLabel")
         caption.setWordWrap(True)
@@ -258,10 +262,26 @@ class LocalDatabaseTab(QWidget):
 
         pipeline = QHBoxLayout()
         pipeline.setSpacing(4)
-        self.pipe_dif = _PipelineNode("DIF")
-        self.pipe_cif = _PipelineNode("CIF")
-        self.pipe_db = _PipelineNode("Import")
-        self.pipe_index = _PipelineNode("Index")
+        self.pipe_dif = _PipelineNode(
+            "DIF",
+            on_click=self.pipeline_open_dif_download,
+            click_hint="Click to open the AMCSD download page (dif.zip).",
+        )
+        self.pipe_cif = _PipelineNode(
+            "CIF",
+            on_click=self.pipeline_open_cif_download,
+            click_hint="Click to open the AMCSD download page (cif.zip).",
+        )
+        self.pipe_db = _PipelineNode(
+            "Import",
+            on_click=self.pipeline_locate_archives,
+            click_hint="Click to locate local DIF and/or CIF archives.",
+        )
+        self.pipe_index = _PipelineNode(
+            "Index",
+            on_click=self.pipeline_build_index,
+            click_hint="Click to build or rebuild the search index.",
+        )
         nodes = (self.pipe_dif, self.pipe_cif, self.pipe_db, self.pipe_index)
         for i, node in enumerate(nodes):
             pipeline.addWidget(node, 1)
@@ -280,7 +300,7 @@ class LocalDatabaseTab(QWidget):
         self.setup_db_btn = QPushButton("Set Up Database…")
         self.setup_db_btn.setObjectName("primaryButton")
         self.setup_db_btn.setToolTip(
-            "Guided setup: download AMCSD DIF (and optional CIF), import patterns, "
+            "Guided setup: download AMCSD DIF and CIF, import patterns, "
             "and build the search index"
         )
         self.setup_db_btn.clicked.connect(self.open_database_setup)
@@ -332,6 +352,13 @@ class LocalDatabaseTab(QWidget):
         diffraction_stats_btn.clicked.connect(self.show_diffraction_statistics)
         diffraction_stats_btn.setToolTip("View statistics about stored diffraction patterns")
         right_col.addWidget(diffraction_stats_btn)
+
+        find_dupes_btn = QPushButton("Find Duplicate Records")
+        find_dupes_btn.clicked.connect(self.find_duplicate_records)
+        find_dupes_btn.setToolTip(
+            "Look for minerals that share the same AMCSD id (or CIF hash)"
+        )
+        left_col.addWidget(find_dupes_btn)
 
         grid.addLayout(left_col)
         grid.addLayout(right_col)
@@ -465,7 +492,7 @@ class LocalDatabaseTab(QWidget):
         self.use_for_matching_btn.setEnabled(False)
         actions_col.addWidget(self.use_for_matching_btn)
 
-        self.view_cif_btn = QPushButton("View CIF Content")
+        self.view_cif_btn = QPushButton("View CIF Details")
         self.view_cif_btn.clicked.connect(self.view_cif_content)
         self.view_cif_btn.setEnabled(False)
         actions_col.addWidget(self.view_cif_btn)
@@ -545,6 +572,131 @@ class LocalDatabaseTab(QWidget):
         self._setup_dialog.show()
         self._setup_dialog.raise_()
         self._setup_dialog.activateWindow()
+
+    def pipeline_open_dif_download(self):
+        """Step 1: open the AMCSD page where dif.zip can be downloaded."""
+        webbrowser.open(AMCSD_DOWNLOAD_PAGE)
+        self.status_label.setText(
+            "Opened AMCSD downloads — get dif.zip, then click Import to locate it."
+        )
+
+    def pipeline_open_cif_download(self):
+        """Step 2: open the AMCSD page where cif.zip can be downloaded."""
+        webbrowser.open(AMCSD_DOWNLOAD_PAGE)
+        self.status_label.setText(
+            "Opened AMCSD downloads — get cif.zip, then click Import to locate it."
+        )
+
+    def pipeline_locate_archives(self):
+        """Step 3: ask the user to find local DIF and/or CIF archives."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Locate Archives")
+        dialog.setMinimumWidth(360)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(
+            "Point to archives you already downloaded:\n"
+            "• Find DIF — dif.zip or difdata.dif (search patterns)\n"
+            "• Find CIF — cif.zip (indexed reflections + details)"
+        ))
+
+        btn_row = QHBoxLayout()
+        find_dif_btn = QPushButton("Find DIF…")
+        find_dif_btn.setObjectName("primaryButton")
+        find_cif_btn = QPushButton("Find CIF…")
+        close_btn = QPushButton("Close")
+        btn_row.addWidget(find_dif_btn)
+        btn_row.addWidget(find_cif_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        find_dif_btn.clicked.connect(lambda: self._accept_then(dialog, self._locate_and_import_dif))
+        find_cif_btn.clicked.connect(lambda: self._accept_then(dialog, self._locate_cif_archive))
+        close_btn.clicked.connect(dialog.reject)
+        dialog.exec_()
+
+    def _accept_then(self, dialog: QDialog, action):
+        dialog.accept()
+        action()
+
+    def _locate_and_import_dif(self):
+        """Copy a user-selected DIF archive into data/ and offer to import it."""
+        start = str(project_data_dir())
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Find DIF Archive",
+            start,
+            "DIF / Zip (*.dif *.txt *.zip);;All Files (*)",
+        )
+        if not path:
+            return
+
+        src = Path(path)
+        dest_dir = project_data_dir()
+        suffix = src.suffix.lower()
+        if suffix == ".zip":
+            dest = dest_dir / "dif.zip"
+        elif suffix in (".dif", ".txt"):
+            dest = dest_dir / "difdata.dif"
+        else:
+            QMessageBox.warning(
+                self,
+                "Unsupported File",
+                "Please choose a .dif, .txt, or .zip DIF archive.",
+            )
+            return
+
+        try:
+            if src.resolve() != dest.resolve():
+                shutil.copy2(src, dest)
+            self.status_label.setText(f"Located DIF: {dest.name}")
+            self.update_database_stats()
+        except Exception as e:
+            QMessageBox.critical(self, "Copy Failed", f"Could not copy DIF archive:\n{e}")
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Import DIF?",
+            f"Saved {dest.name} to the data folder.\n\n"
+            "Import patterns into the local database now?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if reply == QMessageBox.Yes:
+            self.start_bulk_import(str(dest))
+
+    def _locate_cif_archive(self):
+        """Copy a user-selected cif.zip into data/ and reload the repository."""
+        start = str(project_data_dir())
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Find CIF Archive",
+            start,
+            "CIF Zip (*.zip);;All Files (*)",
+        )
+        if not path:
+            return
+
+        src = Path(path)
+        dest = project_data_dir() / "cif.zip"
+        try:
+            if src.resolve() != dest.resolve():
+                shutil.copy2(src, dest)
+            self.cif_repo.reload()
+            self.status_label.setText(f"Located CIF: {dest.name}")
+            self.update_database_stats()
+            QMessageBox.information(
+                self,
+                "CIF Archive Ready",
+                f"Saved {dest.name} for indexed reflections and mineral details.",
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Copy Failed", f"Could not copy CIF archive:\n{e}")
+
+    def pipeline_build_index(self):
+        """Step 4: build the search index from imported patterns."""
+        self.build_search_index()
 
     def maybe_offer_first_time_setup(self):
         """Prompt once when the local database still needs required setup steps."""
@@ -995,7 +1147,7 @@ class LocalDatabaseTab(QWidget):
 
         menu = QMenu(self)
 
-        view_action = menu.addAction("View CIF…")
+        view_action = menu.addAction("View CIF Details…")
         view_action.setEnabled(has_cif)
         if not has_cif:
             view_action.setToolTip(f"No CIF in archive for AMCSD {amcsd_id}")
@@ -1289,6 +1441,104 @@ This approach is much more efficient and provides the same accuracy!
         """.strip()
         
         QMessageBox.information(self, "Diffraction Pattern Statistics", message)
+
+    def find_duplicate_records(self):
+        """Scan for duplicate mineral rows and optionally remove extras."""
+        self.status_label.setText("Scanning for duplicate records…")
+        QApplication.processEvents()
+        try:
+            report = self.db_manager.find_duplicate_minerals()
+        except Exception as e:
+            QMessageBox.critical(self, "Duplicate Scan Failed", str(e))
+            self.status_label.setText("Duplicate scan failed")
+            return
+
+        groups = report.get("by_amcsd_id", []) + report.get("by_cif_hash", [])
+        if not groups:
+            QMessageBox.information(
+                self,
+                "No Duplicates Found",
+                "No duplicate minerals were found by AMCSD id or CIF hash.",
+            )
+            self.status_label.setText("No duplicates found")
+            return
+
+        lines = [
+            f"Found {report['group_count']} duplicate group(s) "
+            f"({report['extra_row_count']} extra row(s)).\n",
+            "Keeping the lowest database id in each group.\n",
+        ]
+        for group in groups[:80]:
+            reason = "AMCSD id" if group["reason"] == "amcsd_id" else "CIF hash"
+            lines.append(
+                f"• {reason} {group['key']}: {group['count']} copies "
+                f"(keep id {group['keep_id']}, remove {group['extra_ids']})"
+            )
+            sample = group["records"][0]
+            lines.append(
+                f"    {sample.get('mineral_name', '?')}  "
+                f"{sample.get('chemical_formula') or ''}  "
+                f"{sample.get('space_group') or ''}"
+            )
+        if len(groups) > 80:
+            lines.append(f"\n…and {len(groups) - 80} more group(s).")
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Duplicate Records")
+        dialog.resize(640, 420)
+        dlg_layout = QVBoxLayout(dialog)
+        summary = QTextEdit()
+        summary.setReadOnly(True)
+        summary.setPlainText("\n".join(lines))
+        dlg_layout.addWidget(summary)
+
+        buttons = QHBoxLayout()
+        remove_btn = QPushButton(
+            f"Remove {report['extra_row_count']} Extra Cop{'y' if report['extra_row_count'] == 1 else 'ies'}"
+        )
+        remove_btn.setObjectName("primaryButton")
+        close_btn = QPushButton("Close")
+        buttons.addWidget(remove_btn)
+        buttons.addStretch()
+        buttons.addWidget(close_btn)
+        dlg_layout.addLayout(buttons)
+
+        def _remove_extras():
+            reply = QMessageBox.question(
+                dialog,
+                "Remove Duplicates?",
+                f"Delete {report['extra_row_count']} extra mineral row(s)?\n\n"
+                "The oldest row (lowest id) in each group is kept. "
+                "Related diffraction patterns for the deleted rows are removed too.\n"
+                "Rebuild the search index afterward if you use Phases search.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+            extra_ids = [mid for g in groups for mid in g["extra_ids"]]
+            try:
+                deleted = self.db_manager.delete_minerals_by_ids(extra_ids)
+            except Exception as e:
+                QMessageBox.critical(dialog, "Delete Failed", str(e))
+                return
+            QMessageBox.information(
+                dialog,
+                "Duplicates Removed",
+                f"Deleted {deleted} mineral row(s).\n"
+                "Consider rebuilding the search index (Advanced).",
+            )
+            dialog.accept()
+            self.update_database_stats()
+            self.status_label.setText(f"Removed {deleted} duplicate mineral(s)")
+
+        remove_btn.clicked.connect(_remove_extras)
+        close_btn.clicked.connect(dialog.reject)
+        dialog.exec_()
+        if self.status_label.text().startswith("Scanning"):
+            self.status_label.setText(
+                f"Found {report['group_count']} duplicate group(s)"
+            )
     
     def recalculate_all_patterns(self):
         """Recalculate all existing diffraction patterns with improved intensity calculations"""
