@@ -84,6 +84,10 @@ class XRDMainWindow(QMainWindow):
         db_action.triggered.connect(self.workspace.open_database)
         tools_menu.addAction(db_action)
 
+        setup_db_action = QAction("Set Up &Database…", self)
+        setup_db_action.triggered.connect(self.workspace.open_database_setup)
+        tools_menu.addAction(setup_db_action)
+
         settings_action = QAction("&Settings…", self)
         settings_action.triggered.connect(self.open_settings)
         tools_menu.addAction(settings_action)

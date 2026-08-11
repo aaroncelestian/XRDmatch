@@ -5,8 +5,18 @@ Cross-references mineral names with official IMA data for chemistry and space gr
 
 import csv
 import os
+import unicodedata
 from typing import Dict, List, Optional, Tuple
 from difflib import SequenceMatcher
+
+
+def _fold_name(name: str) -> str:
+    """ASCII-fold a mineral name so Åkermanite matches Akermanite."""
+    if not name:
+        return ''
+    decomposed = unicodedata.normalize('NFKD', name)
+    return ''.join(c for c in decomposed if not unicodedata.combining(c)).lower().strip()
+
 
 class IMAMineralDatabase:
     """
@@ -23,6 +33,7 @@ class IMAMineralDatabase:
         self.csv_path = csv_path
         self.minerals = {}  # mineral_name -> mineral_data
         self.mineral_names_lower = {}  # lowercase name -> official name
+        self.mineral_names_folded = {}  # ascii-folded name -> official name
         
         if os.path.exists(csv_path):
             self._load_database()
@@ -39,11 +50,13 @@ class IMAMineralDatabase:
                     mineral_name = row.get('Mineral Name', '').strip()
                     if not mineral_name:
                         continue
+
+                    plain_name = (row.get('Mineral Name (plain)') or mineral_name).strip()
                     
                     # Store mineral data
                     self.minerals[mineral_name] = {
                         'name': mineral_name,
-                        'plain_name': row.get('Mineral Name (plain)', mineral_name),
+                        'plain_name': plain_name,
                         'chemistry': row.get('IMA Chemistry', row.get('Valence Chemistry', '')),
                         'chemistry_concise': row.get('IMA Chemistry (concise)', ''),
                         'space_group': row.get('Space Groups', ''),
@@ -56,8 +69,12 @@ class IMAMineralDatabase:
                         'structural_group': row.get('Structural Groupname', '')
                     }
                     
-                    # Create lowercase lookup
+                    # Create lowercase / ascii-fold lookups
                     self.mineral_names_lower[mineral_name.lower()] = mineral_name
+                    self.mineral_names_folded[_fold_name(mineral_name)] = mineral_name
+                    if plain_name:
+                        self.mineral_names_lower[plain_name.lower()] = mineral_name
+                        self.mineral_names_folded[_fold_name(plain_name)] = mineral_name
             
             print(f"✅ Loaded {len(self.minerals)} minerals from IMA database")
             
@@ -66,7 +83,7 @@ class IMAMineralDatabase:
     
     def get_mineral_info(self, mineral_name: str) -> Optional[Dict]:
         """
-        Get mineral information by name (case-insensitive)
+        Get mineral information by name (case-insensitive, accent-insensitive)
         
         Args:
             mineral_name: Mineral name to look up
@@ -85,6 +102,12 @@ class IMAMineralDatabase:
         mineral_lower = mineral_name.lower()
         if mineral_lower in self.mineral_names_lower:
             official_name = self.mineral_names_lower[mineral_lower]
+            return self.minerals[official_name]
+
+        # Try ascii-folded match (Akermanite → Åkermanite)
+        folded = _fold_name(mineral_name)
+        if folded in self.mineral_names_folded:
+            official_name = self.mineral_names_folded[folded]
             return self.minerals[official_name]
         
         return None

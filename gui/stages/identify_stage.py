@@ -1924,13 +1924,7 @@ class IdentifyStage(QWidget):
         return note
 
     def _ultra_fast(self, pattern, min_correlation, max_results):
-        if self.fast_engine.search_index is None:
-            QMessageBox.warning(
-                self,
-                "Search Index Required",
-                "No search index is loaded.\n\n"
-                "Open Database and build/load the search index there, then try again.",
-            )
+        if not self._ensure_search_index(required=True):
             return []
         return self.fast_engine.ultra_fast_correlation_search(
             pattern,
@@ -1939,14 +1933,46 @@ class IdentifyStage(QWidget):
             ambient_only=self.ambient_only.isChecked(),
         )
 
+    def _ensure_search_index(self, *, required: bool = False) -> bool:
+        """
+        True when the vectorized index is ready.
+
+        Peak Match / Pearson / Combined / Ensemble are fast with it and fall
+        back to a full-database walk without it. Ultra-Fast needs it outright.
+        """
+        if self.fast_engine.search_index is not None:
+            return True
+        if required:
+            QMessageBox.warning(
+                self,
+                "Search Index Required",
+                "No search index is loaded.\n\n"
+                "Open Database and build/load the search index there, then try again.",
+            )
+        return False
+
+    def _screen_peak_candidate_ids(self, peak_data: dict, tolerance: float) -> list:
+        """Mineral IDs from the index peak-coverage screen, or empty if unavailable."""
+        if self.fast_engine.search_index is None:
+            return []
+        pool = self.fast_engine.screen_by_peak_coverage(
+            peak_data["two_theta"],
+            tolerance=tolerance,
+            top_n=self.pool_size.value(),
+            min_coverage=self.pool_min_coverage.value(),
+            wavelength=peak_data.get("wavelength"),
+            ambient_only=self.ambient_only.isChecked(),
+        ) or []
+        return [r["mineral_id"] for r in pool if r.get("mineral_id") is not None]
+
     def _legacy_search(self, pattern, method: str, peaks_override=None):
         """
-        The pre-fingerprint search methods, run straight on the UI thread.
+        Peak Match / Pearson / Combined / Ensemble.
 
-        Correlation compares every stored pattern point by point, so these
-        take on the order of a minute over the full database and the window
-        stops responding while they do. The wait cursor is there to say the
-        application is working rather than wedged.
+        With a loaded search index these route through matrix screening /
+        correlation and only fully score a pool. Without an index they walk
+        the database (still optimized vs the old per-100 log spam). The wait
+        cursor covers the UI while a fallback walk runs.
         """
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
@@ -1966,29 +1992,47 @@ class IdentifyStage(QWidget):
         min_c = self.min_corr.value()
         max_r = self.max_results.value()
         ptol = self.peak_tol.value()
-
         ambient_only = self.ambient_only.isChecked()
+        has_index = self._ensure_search_index(required=False)
+        candidate_ids = None
+        if has_index and method in ("peaks", "combined", "ensemble"):
+            if peaks is not None and len(peak_data.get("two_theta", [])) > 0:
+                candidate_ids = self._screen_peak_candidate_ids(peak_data, ptol)
+                if not candidate_ids:
+                    print("Peak coverage screen returned no candidates; "
+                          "falling back to full peak walk.")
 
         if method == "peaks":
             return self.search_engine.search_by_peaks(
                 peak_data, tolerance=ptol, max_results=max_r,
                 ambient_only=ambient_only,
+                candidate_ids=candidate_ids if candidate_ids else None,
             )
         if method == "correlation":
+            if has_index:
+                return self.fast_engine.ultra_fast_correlation_search(
+                    pattern,
+                    min_correlation=min_c,
+                    max_results=max_r,
+                    ambient_only=ambient_only,
+                )
             return self.search_engine.search_by_correlation(
                 pattern, min_correlation=min_c, max_results=max_r,
                 ambient_only=ambient_only,
             )
-        # The peak half wants the peak list, the correlation half wants the
-        # measured profile — handing either one both makes its score meaningless
+        # Peak half wants the peak list; correlation half wants the profile
         if method == "combined":
             return self.search_engine.combined_search(
                 peak_data,
                 peak_tolerance=ptol,
                 min_correlation=min_c,
+                peak_weight=self.peak_weight.value(),
+                correlation_weight=self.corr_weight.value(),
                 max_results=max_r,
                 full_pattern=pattern,
                 ambient_only=ambient_only,
+                fast_search_engine=self.fast_engine if has_index else None,
+                candidate_ids=candidate_ids if candidate_ids else None,
             )
         return self.search_engine.ensemble_search(
             peak_data,
@@ -1998,7 +2042,8 @@ class IdentifyStage(QWidget):
             min_correlation=min_c,
             full_pattern=pattern,
             ambient_only=ambient_only,
-            fast_search_engine=self.fast_engine,
+            fast_search_engine=self.fast_engine if has_index else None,
+            candidate_ids=candidate_ids if candidate_ids else None,
         )
 
     def _result_to_phase(self, result: dict) -> dict:

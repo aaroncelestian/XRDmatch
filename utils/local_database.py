@@ -807,9 +807,12 @@ class LocalCIFDatabase:
     def bulk_import_amcsd_dif(self, dif_file_path: str, progress_callback=None) -> int:
         """
         Import entire AMCSD bulk DIF file with all minerals
+
+        Accepts a separator-delimited bulk DIF file, a zip of one-file-per-mineral
+        DIF/TXT records (as shipped by AMCSD), or a directory of those files.
         
         Args:
-            dif_file_path: Path to the AMCSD bulk DIF file
+            dif_file_path: Path to the AMCSD bulk DIF file, zip, or directory
             progress_callback: Optional callback function for progress updates
             
         Returns:
@@ -818,11 +821,7 @@ class LocalCIFDatabase:
         try:
             print(f"\n🔨 Starting bulk AMCSD DIF import from: {dif_file_path}")
             
-            with open(dif_file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                content = f.read()
-            
-            # Split into individual mineral blocks
-            mineral_blocks = self._split_amcsd_dif_blocks(content)
+            mineral_blocks = self._iter_dif_blocks(dif_file_path)
             total_blocks = len(mineral_blocks)
             
             print(f"📊 Found {total_blocks} mineral blocks to process")

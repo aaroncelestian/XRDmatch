@@ -689,42 +689,75 @@ class PatternSearchTab(QWidget):
             self.status_label.setText("Searching...")
 
             if method_idx == 1:
+                candidate_ids = None
+                if (self.fast_search_engine.search_index is not None
+                        and self.experimental_peaks is not None):
+                    pool = self.fast_search_engine.screen_by_peak_coverage(
+                        peak_data['two_theta'],
+                        tolerance=peak_tol,
+                        top_n=min(3000, max(100, max_results * 20)),
+                        min_coverage=0.05,
+                        wavelength=peak_data.get('wavelength'),
+                    ) or []
+                    candidate_ids = [r['mineral_id'] for r in pool] or None
                 results = self.search_engine.search_by_peaks(
-                    peak_data, tolerance=peak_tol, max_results=max_results
+                    peak_data, tolerance=peak_tol, max_results=max_results,
+                    candidate_ids=candidate_ids,
                 )
             elif method_idx == 2:
                 results = self.search_engine.search_by_correlation(
-                    pattern_to_use, min_correlation=min_correlation, max_results=max_results
+                    pattern_to_use, min_correlation=min_correlation,
+                    max_results=max_results,
+                    fast_search_engine=self.fast_search_engine,
                 )
             elif method_idx == 3:
-                combined_input = {
-                    **pattern_to_use,
-                    'two_theta': peak_data.get('two_theta', pattern_to_use['two_theta']),
-                    'intensity': peak_data.get('intensity', pattern_to_use['intensity']),
+                peak_input = pattern_to_use if self.experimental_peaks is None else {
+                    'two_theta': peak_data['two_theta'],
+                    'intensity': peak_data['intensity'],
+                    'wavelength': pattern_to_use.get('wavelength', 1.5406),
                 }
-                # combined_search expects peaks in experimental_data and also full pattern
-                # Pass full pattern; peak search uses two_theta/intensity from it
+                candidate_ids = None
+                if (self.fast_search_engine.search_index is not None
+                        and self.experimental_peaks is not None):
+                    pool = self.fast_search_engine.screen_by_peak_coverage(
+                        peak_input['two_theta'],
+                        tolerance=peak_tol,
+                        top_n=min(3000, max(100, max_results * 20)),
+                        min_coverage=0.05,
+                        wavelength=peak_input.get('wavelength'),
+                    ) or []
+                    candidate_ids = [r['mineral_id'] for r in pool] or None
                 results = self.search_engine.combined_search(
-                    pattern_to_use if self.experimental_peaks is None else {
-                        'two_theta': peak_data['two_theta'],
-                        'intensity': peak_data['intensity'],
-                        'wavelength': pattern_to_use.get('wavelength', 1.5406),
-                        # correlation path needs full pattern — stash under alternate keys
-                        'full_two_theta': pattern_to_use['two_theta'],
-                        'full_intensity': pattern_to_use['intensity'],
-                    },
+                    peak_input,
                     peak_tolerance=peak_tol,
                     min_correlation=min_correlation,
-                    max_results=max_results
+                    max_results=max_results,
+                    full_pattern=pattern_to_use,
+                    fast_search_engine=self.fast_search_engine,
+                    candidate_ids=candidate_ids,
                 )
             else:  # ensemble
+                ens_peaks = pattern_to_use if self.experimental_peaks is None else peak_data
+                candidate_ids = None
+                if (self.fast_search_engine.search_index is not None
+                        and self.experimental_peaks is not None):
+                    pool = self.fast_search_engine.screen_by_peak_coverage(
+                        ens_peaks['two_theta'],
+                        tolerance=peak_tol,
+                        top_n=min(3000, max(100, max_results * 20)),
+                        min_coverage=0.05,
+                        wavelength=ens_peaks.get('wavelength'),
+                    ) or []
+                    candidate_ids = [r['mineral_id'] for r in pool] or None
                 results = self.search_engine.ensemble_search(
-                    pattern_to_use if self.experimental_peaks is None else peak_data,
+                    ens_peaks,
                     methods=['peaks', 'correlation', 'ultrafast'],
                     max_results=max_results,
                     peak_tolerance=peak_tol,
                     min_correlation=min_correlation,
-                    fast_search_engine=self.fast_search_engine
+                    full_pattern=pattern_to_use,
+                    fast_search_engine=self.fast_search_engine,
+                    candidate_ids=candidate_ids,
                 )
 
             self.display_search_results(results)

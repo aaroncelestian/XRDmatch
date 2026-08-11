@@ -354,6 +354,20 @@ class CifRepository:
                 self._zip.close()
                 self._zip = None
 
+    def reload(self):
+        """Rebuild the archive index (call after downloading a new cif.zip)."""
+        with self._lock:
+            if self._zip is not None:
+                try:
+                    self._zip.close()
+                except Exception:
+                    pass
+                self._zip = None
+            self._index = None
+            self._metadata_cache.clear()
+        # Eager rebuild so callers can check .available immediately
+        self._ensure_index()
+
 
 _shared_repository: Optional[CifRepository] = None
 

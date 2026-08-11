@@ -353,6 +353,12 @@ class AnalysisWorkspace(QWidget):
         self._database_dialog.raise_()
         self._database_dialog.activateWindow()
 
+    def open_database_setup(self):
+        """Open Database Manager and launch the guided setup walkthrough."""
+        self.open_database()
+        if self._database_dialog is not None:
+            self._database_dialog.db_tab.open_database_setup()
+
     def _on_db_phases(self, phases: list):
         self.identify_stage.add_phases_from_database(phases)
         self.show_bottom_tab("phases")

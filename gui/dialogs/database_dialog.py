@@ -1,6 +1,6 @@
 """Database Manager dialog — hosts LocalDatabaseTab outside the main workflow."""
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QDialog, QVBoxLayout, QDialogButtonBox
 
 from gui.local_database_tab import LocalDatabaseTab
@@ -25,6 +25,9 @@ class DatabaseManagerDialog(QDialog):
         if close_btn:
             close_btn.clicked.connect(self.accept)
         layout.addWidget(buttons)
+
+        # Offer guided setup after the dialog is shown (avoids stacking prompts)
+        QTimer.singleShot(0, self.db_tab.maybe_offer_first_time_setup)
 
     @property
     def phases_selected(self):

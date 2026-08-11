@@ -15,7 +15,9 @@ from utils.local_database import LocalCIFDatabase
 from utils.cif_repository import get_cif_repository
 from utils.conditions import (AMBIENT_MAX_PRESSURE_GPA, AMBIENT_MAX_TEMPERATURE_K,
                               AMBIENT_MIN_TEMPERATURE_K, Conditions)
+from utils.database_setup import get_setup_status
 from gui.dialogs.cif_dialog import CifViewerDialog
+from gui.dialogs.database_setup_dialog import DatabaseSetupDialog
 
 class DatabaseImportThread(QThread):
     """Thread for importing CIF files to local database"""
@@ -164,6 +166,8 @@ class LocalDatabaseTab(QWidget):
         self.db_manager = LocalCIFDatabase()
         self.cif_repo = get_cif_repository()
         self.search_results = []
+        self._setup_dialog = None
+        self._offered_setup = False
         self.init_ui()
         self.update_database_stats()
     
@@ -186,6 +190,15 @@ class LocalDatabaseTab(QWidget):
         stats_layout = QHBoxLayout()
         self.stats_label = QLabel("Database: Loading...")
         stats_layout.addWidget(self.stats_label, 1)
+
+        self.setup_db_btn = QPushButton("Set Up Database…")
+        self.setup_db_btn.setObjectName("primaryButton")
+        self.setup_db_btn.setToolTip(
+            "Guided first-time setup: download AMCSD data, import patterns, "
+            "and build the search index"
+        )
+        self.setup_db_btn.clicked.connect(self.open_database_setup)
+        stats_layout.addWidget(self.setup_db_btn)
 
         refresh_btn = QPushButton("Refresh Stats")
         refresh_btn.clicked.connect(self.update_database_stats)
@@ -385,9 +398,68 @@ class LocalDatabaseTab(QWidget):
                 self.stats_label.setText(base_stats + pattern_info)
             else:
                 self.stats_label.setText(base_stats + " | No diffraction patterns calculated")
+
+            setup = get_setup_status(self.db_manager)
+            if setup.required_complete:
+                self.setup_db_btn.setText("Database Setup…")
+            else:
+                self.setup_db_btn.setText("Set Up Database…")
                 
         except Exception as e:
             self.stats_label.setText(f"Database error: {e}")
+
+    def open_database_setup(self):
+        """Open the guided first-time database setup walkthrough."""
+        self._offered_setup = True  # suppress the empty-DB prompt while wizard is open
+        if self._setup_dialog is None:
+            self._setup_dialog = DatabaseSetupDialog(self.db_manager, parent=self)
+            self._setup_dialog.setup_finished.connect(self._on_setup_finished)
+        self._setup_dialog.refresh_status()
+        self._setup_dialog.show()
+        self._setup_dialog.raise_()
+        self._setup_dialog.activateWindow()
+
+    def maybe_offer_first_time_setup(self):
+        """Prompt once when the local database still needs required setup steps."""
+        if self._offered_setup:
+            return
+        self._offered_setup = True
+        try:
+            status = get_setup_status(self.db_manager)
+        except Exception:
+            return
+        if status.required_complete:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Set Up Local Database?",
+            "Your local diffraction database is not ready yet.\n\n"
+            "Would you like to run the guided setup now?\n"
+            "(Downloads AMCSD data, imports patterns, and builds the search index.)",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if reply == QMessageBox.Yes:
+            self.open_database_setup()
+
+    def _on_setup_finished(self):
+        self.update_database_stats()
+        self._update_index_status_label()
+        try:
+            self.cif_repo.reload()
+        except Exception as exc:
+            print(f"CIF repository reload after setup: {exc}")
+
+    def _update_index_status_label(self):
+        """Refresh the index status line after setup or a manual rebuild."""
+        try:
+            status = get_setup_status(self.db_manager)
+            if status.index_ready:
+                self.index_status_label.setText(status.index_detail)
+            else:
+                self.index_status_label.setText("Not built")
+        except Exception:
+            pass
 
     def build_search_index(self):
         """Build or rebuild the ultra-fast pattern search index."""
