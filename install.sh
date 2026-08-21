@@ -141,6 +141,54 @@ install_miniconda() {
   return 1
 }
 
+# Recent conda builds refuse to create envs until the Anaconda channel
+# Terms of Service are accepted. Prompt once, then record acceptance.
+accept_conda_tos() {
+  local channels=(
+    "https://repo.anaconda.com/pkgs/main"
+    "https://repo.anaconda.com/pkgs/r"
+  )
+  local channel ans
+
+  # Older conda has no `tos` subcommand — nothing to do.
+  if ! conda tos --help >/dev/null 2>&1; then
+    return 0
+  fi
+
+  step "Step 1d — Anaconda Terms of Service"
+  echo "  Creating conda environments uses Anaconda package channels."
+  echo "  Conda requires you to accept their Terms of Service once:"
+  echo
+  for channel in "${channels[@]}"; do
+    echo "    - $channel"
+  done
+  echo
+  echo "  Terms: https://www.anaconda.com/terms-of-service"
+  echo
+  read -r -p "  Accept Anaconda channel Terms of Service? [Y/n] " ans
+  ans="${ans:-Y}"
+  if [[ ! "$ans" =~ ^[Yy]$ ]]; then
+    fail "Cannot create the conda environment without accepting the Terms."
+    echo "    You can accept them later with:"
+    for channel in "${channels[@]}"; do
+      echo "      conda tos accept --override-channels --channel $channel"
+    done
+    echo "    Then re-run:  ./install.sh"
+    exit 1
+  fi
+
+  for channel in "${channels[@]}"; do
+    if conda tos accept --override-channels --channel "$channel"; then
+      ok "Accepted: $channel"
+    else
+      fail "Could not accept Terms for: $channel"
+      echo "    Try manually:"
+      echo "      conda tos accept --override-channels --channel $channel"
+      exit 1
+    fi
+  done
+}
+
 # --- main ---
 
 clear 2>/dev/null || true
@@ -151,9 +199,10 @@ echo
 echo "This will:"
 echo "  1. Check for Anaconda / Miniconda (conda)"
 echo "  2. Install Miniconda if conda is missing"
-echo "  3. Create a conda env named '${ENV_NAME}' (Python ${PYTHON_VERSION})"
-echo "  4. Install XRDmatch dependencies from requirements.txt"
-echo "  5. Verify the install"
+echo "  3. Ask you to accept Anaconda channel Terms of Service (if needed)"
+echo "  4. Create a conda env named '${ENV_NAME}' (Python ${PYTHON_VERSION})"
+echo "  5. Install XRDmatch dependencies from requirements.txt"
+echo "  6. Verify the install"
 echo
 echo "Project folder: $SCRIPT_DIR"
 pause
@@ -191,6 +240,8 @@ else
     exit 1
   fi
 fi
+
+accept_conda_tos
 
 # ---------- Step 2: env ----------
 step "Step 2 — Create conda environment '${ENV_NAME}'"
