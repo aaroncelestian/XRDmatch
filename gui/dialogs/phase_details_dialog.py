@@ -14,6 +14,9 @@ from PyQt5.QtWidgets import (
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from utils.fingerprint_search import (
+    line_count_explanation, line_count_summary, offset_summary,
+)
 from utils.two_theta_shift import DISPLACEMENT, describe as describe_shift
 
 MINDAT_SEARCH = "https://www.mindat.org/search.php?name={}"
@@ -175,7 +178,9 @@ class PhaseDetailsDialog(QDialog):
             rows.extend([
                 ("Fingerprint", _fmt(fp.get("score"), ".3f")),
                 ("Evidence", evidence_text),
-                ("Lines found", f"{fp.get('n_found', 0)}/{fp.get('n_expected', 0)}"),
+                ("Lines found", line_count_summary(fp)),
+                ("Line-count error", line_count_explanation(fp) or "—"),
+                ("Mean |Δ2θ|", offset_summary(fp) or "—"),
                 ("Strongest line", "present" if fp.get("top_found") else "missing"),
                 ("Position quality", _fmt(fp.get("position_quality"), ".2f")),
                 ("Intensity consistency", _fmt(fp.get("intensity_consistency"), ".2f")),

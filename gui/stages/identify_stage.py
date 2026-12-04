@@ -17,6 +17,7 @@ from utils.emphasis import DEFAULT_WEIGHT as EMPHASIS_DEFAULT_WEIGHT
 from utils.fast_pattern_search import FastPatternSearchEngine
 from utils.pattern_search import PatternSearchEngine
 from utils.local_database import get_local_database
+from utils.quant_errors import format_weight
 from utils.rir_quant import quantify as rir_quantify, summary_lines as rir_summary_lines
 from utils.fingerprint_search import (
     coincidence_fraction,
@@ -2267,7 +2268,8 @@ class IdentifyStage(QWidget):
         quantified = [p for p in result["phases"] if p.get("weight_percent") is not None]
         if quantified:
             headline = ", ".join(
-                f"{p['name']} {p['weight_percent']:.1f}%" for p in quantified[:4]
+                f"{p['name']} {format_weight(p['weight_percent'], p.get('weight_percent_esd'))}%"
+                for p in quantified[:4]
             )
             extra = "" if len(quantified) <= 4 else f" +{len(quantified) - 4} more"
             note = ""

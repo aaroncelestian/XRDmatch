@@ -192,6 +192,14 @@ class QuantDialog(QDialog):
             f"{result.get('explained_fraction', 0.0) * 100:.0f}% of intensity explained",
             f"FWHM={result.get('fwhm', 0.0):.3f}°",
         ]
+        chi2 = result.get("reduced_chi2")
+        if chi2 is not None:
+            try:
+                chi2 = float(chi2)
+            except (TypeError, ValueError):
+                chi2 = float("nan")
+            if np.isfinite(chi2):
+                header.append(f"χ²ν={chi2:.2f}")
         if result.get("missing_rir"):
             header.append(f"no RIR: {', '.join(result['missing_rir'][:3])}")
         self.quant_results_label.setText("RIR quantification — " + "  ·  ".join(header))

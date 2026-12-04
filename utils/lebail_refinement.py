@@ -14,6 +14,7 @@ import copy
 import warnings
 
 from utils import kalpha_filter as kalpha
+from utils import quant_errors
 from utils import unit_cell as cells
 from utils.profile_functions import (
     MAX_ASYMMETRY, asymmetry_exponent, flank_widths, phase_widths,
@@ -112,6 +113,9 @@ class LeBailRefinement:
         # between them. Off by default: it changes the fit, not just the report.
         self.fit_peak_regions_only = False
         self._fit_mask = None
+        # Filled at the end of a refinement. Phase summaries read it for the
+        # weight-percent and parameter standard deviations.
+        self._error_analysis = None
 
         # 'extract': classic Le Bail, intensities partitioned out of the observed
         #            pattern. Best profile/cell fit, but scale and the intensity
@@ -604,6 +608,7 @@ class LeBailRefinement:
             Dictionary with refinement results
         """
         self.mode = mode if mode in ('trial', 'polish') else 'polish'
+        self._error_analysis = None
         if quiet is not None:
             self.quiet = quiet
         else:
@@ -881,6 +886,25 @@ class LeBailRefinement:
                 'calculated_pattern': calculated_pattern.copy(),
             })
 
+        # Trial fits are repeated for every candidate, so they only get the
+        # scale-factor curvature, which phase_summary computes on its own.
+        # A polish run linearises every free parameter once, at the solution.
+        if self.mode != 'trial':
+            try:
+                self._error_analysis = self._jacobian_error_analysis()
+            except Exception as error:
+                self._log(f"Error analysis failed: {error}")
+                self._error_analysis = None
+
+        summary = self.phase_summary()
+        for row in summary:
+            weight = row.get('weight_percent')
+            esd = row.get('weight_percent_esd')
+            if weight is not None and esd is not None:
+                self._log(
+                    f"  {row['name']}: {quant_errors.format_weight(weight, esd)} wt%"
+                )
+
         final_results = {
             'cancelled': cancelled,
             'converged': (not cancelled) and rwp_change < convergence_threshold,
@@ -895,7 +919,8 @@ class LeBailRefinement:
             'global_parameters': dict(self.global_parameters),
             'intensity_model': self.intensity_model,
             'fit_peak_regions_only': self._fit_mask is not None,
-            'phase_summary': self.phase_summary(),
+            'phase_summary': summary,
+            'error_analysis': self._published_error_analysis(),
         }
         
         self.r_factors = final_results['final_r_factors']
@@ -2494,6 +2519,10 @@ class LeBailRefinement:
         two a row came from. They are only reported for the fixed-intensity
         model, because Le Bail extraction absorbs the scale factor and leaves
         nothing to quantify with.
+
+        `weight_percent_esd` is the marginal standard deviation from the
+        least-squares covariance at this solution. In a two-phase mixture the
+        two errors match, because the percentages have to add to 100.
         """
         quantitative = self.intensity_model == 'fixed'
         contributions = self._calculate_phase_contributions() if self.phases else []
@@ -2515,6 +2544,7 @@ class LeBailRefinement:
                 rir = None
             if rir is not None and not (np.isfinite(rir) and rir > 0):
                 rir = None
+            rir_esd = quant_errors.read_rir_esd(info)
 
             scale = float(params.get('scale_factor', 1.0))
             rows.append({
@@ -2525,6 +2555,7 @@ class LeBailRefinement:
                 'line_area': scale * reference_max * line_area,
                 'sample_width_share': width_share,
                 'rir': rir,
+                'rir_esd': rir_esd,
                 'lattice_scale': float(params.get('lattice_scale', 1.0)),
                 'unit_cell': dict(params.get('unit_cell') or {}),
                 'base_unit_cell': dict(params.get('_base_unit_cell') or {}),
@@ -2598,7 +2629,502 @@ class LeBailRefinement:
                 row['weight_percent'] = row['contribution_percent']
             else:
                 row['weight_percent'] = None
+
+        self._attach_weight_errors(rows, basis)
         return rows
+
+    # Quantities whose uncertainty is propagated from the parameter covariance.
+    # line_intensity is the integrated strongest line, which is what Chung uses;
+    # integrated is the whole phase pattern, which the contribution fallback uses.
+    _ERROR_PHASE_KEYS = (
+        "line_intensity", "integrated", "scale", "microstrain", "crystallite_size",
+        "a", "b", "c", "alpha", "beta", "gamma", "volume",
+    )
+    _ERROR_GLOBAL_KEYS = (
+        "zero_shift", "displacement", "axial_asymmetry", "alpha2_ratio",
+    )
+    _GLOBAL_ERROR_BOUNDS = {
+        "zero_shift": (-0.5, 0.5),
+        "displacement": (-0.5, 0.5),
+        "axial_asymmetry": (-0.2, 0.2),
+        "alpha2_ratio": (0.0, 0.6),
+    }
+
+    def _attach_weight_errors(self, rows: List[Dict], basis: Optional[str]):
+        """
+        Put standard deviations on the rows.
+
+        A polish refinement stores the full linearisation. Anything else —
+        a trial fit, or a summary asked for before a refinement — falls back
+        to the curvature of the scale factors with the profile held fixed,
+        and that one is recomputed so a later change of scale is not reported
+        with the previous uncertainty.
+        """
+        analysis = self._error_analysis
+        if analysis is None or analysis.get("method") == "scale":
+            if self.experimental_data and self.phases and self._uses_fixed_intensities():
+                try:
+                    fresh = self._scale_linear_error_analysis()
+                except Exception as error:
+                    self._log(f"Scale error analysis failed: {error}")
+                    fresh = None
+                if fresh is not None:
+                    analysis = fresh
+                    self._error_analysis = fresh
+
+        phase_esds = (analysis or {}).get("phase_esds") or []
+        for index, row in enumerate(rows):
+            esds = phase_esds[index] if index < len(phase_esds) else {}
+            row["esds"] = dict(esds)
+            row["scale_esd"] = quant_errors.finite_esd(esds.get("scale"))
+            row["weight_percent_esd"] = None
+
+        if basis is None or not analysis:
+            return
+
+        if basis == "rir":
+            intensities = np.asarray(analysis.get("line_intensity"), dtype=float)
+            cov = np.asarray(analysis.get("cov_line_intensity"), dtype=float)
+            rirs = np.array([
+                row["rir"] if row.get("rir") else np.nan for row in rows
+            ], dtype=float)
+            rir_esds = np.array([
+                row["rir_esd"] if row.get("rir_esd") else np.nan for row in rows
+            ], dtype=float)
+            if len(intensities) != len(rows) or cov.shape != (len(rows), len(rows)):
+                return
+            weight_esds = quant_errors.chung_weight_esds(
+                intensities, cov, rirs, rir_esds
+            )
+        else:
+            terms = np.asarray(analysis.get("integrated"), dtype=float)
+            cov = np.asarray(analysis.get("cov_integrated"), dtype=float)
+            if len(terms) != len(rows) or cov.shape != (len(rows), len(rows)):
+                return
+            weight_esds = quant_errors.closed_esds(terms, cov)
+
+        quantified = sum(row.get("weight_percent") is not None for row in rows)
+        for row, esd in zip(rows, weight_esds):
+            if row.get("weight_percent") is None:
+                continue
+            row["weight_percent_esd"] = quant_errors.finite_esd(esd)
+            if quantified == 1:
+                row["weight_esd_note"] = quant_errors.SINGLE_PHASE_NOTE
+
+    def _published_error_analysis(self) -> Optional[Dict]:
+        """The scalar part of the error analysis, safe to keep with the results."""
+        analysis = self._error_analysis or {}
+        if not analysis:
+            return None
+        chi2 = analysis.get("reduced_chi2")
+        try:
+            chi2 = float(chi2)
+        except (TypeError, ValueError):
+            chi2 = None
+        if chi2 is not None and not np.isfinite(chi2):
+            chi2 = None
+        return {
+            "method": analysis.get("method"),
+            "reduced_chi2": chi2,
+            "dof": analysis.get("dof"),
+            "n_obs": analysis.get("n_obs"),
+            "n_param": analysis.get("n_param"),
+            "parameters": list(analysis.get("parameters") or []),
+            "global_esds": {
+                key: quant_errors.finite_esd(value)
+                for key, value in (analysis.get("global_esds") or {}).items()
+            },
+            "note": analysis.get("note") or quant_errors.WEIGHT_ERROR_NOTE,
+        }
+
+    def _scale_linear_error_analysis(self) -> Optional[Dict]:
+        """
+        Uncertainty of the scales with every other parameter held fixed.
+
+        The scale enters the pattern linearly, so this curvature is exact for
+        the intensities. It does not include the uncertainty of the peak shape
+        or the cell; the Jacobian at the end of a polish run does.
+        """
+        if not self.experimental_data or not self.phases:
+            return None
+        if not self._uses_fixed_intensities():
+            return None
+
+        columns = []
+        scales = []
+        free = []
+        line_factor = []
+        for index, phase in enumerate(self.phases):
+            params = phase["parameters"]
+            scale = float(params.get("scale_factor", 0.0) or 0.0)
+            locked = "scale_factor" in self._locked_parameters(params)
+            unit_params = dict(params)
+            unit_params["scale_factor"] = 1.0
+            column = self._calculate_phase_pattern(index, unit_params)
+            area, _ = self._strongest_line_area(index)
+            theo = np.asarray(
+                phase["theoretical_peaks"].get("intensity", []), dtype=float
+            )
+            reference_max = float(np.max(theo)) if len(theo) else 0.0
+            columns.append(column)
+            scales.append(scale)
+            line_factor.append(reference_max * area)
+            column_peak = float(np.max(np.abs(column))) if len(column) else 0.0
+            free.append((not locked) and scale > 1e-8 and column_peak > 0)
+
+        design = np.column_stack(columns)
+        scales = np.asarray(scales, dtype=float)
+        line_factor = np.asarray(line_factor, dtype=float)
+        observed = np.asarray(self.experimental_data["intensity"], dtype=float)
+        target = observed - self._calculate_background()
+        support = np.max(design, axis=1) > 0
+        if self._fit_mask is not None and len(self._fit_mask) == len(support):
+            support = support & self._fit_mask
+        covariance = quant_errors.scale_covariance(
+            design, target, scales,
+            self.experimental_data.get("errors"),
+            free=np.asarray(free, dtype=bool),
+            mask=support,
+        )
+        cov_scale = covariance["cov"]
+        cov_line = cov_scale * np.outer(line_factor, line_factor)
+        per_scale = np.array([float(np.sum(column)) for column in columns])
+        cov_integrated = cov_scale * np.outer(per_scale, per_scale)
+        line_intensity = line_factor * scales
+        integrated = per_scale * scales
+        phase_esds = []
+        for index in range(len(self.phases)):
+            phase_esds.append({
+                "scale": quant_errors.finite_esd(covariance["esd"][index]),
+                "line_intensity": quant_errors.finite_esd(np.sqrt(max(cov_line[index, index], 0.0))),
+                "integrated": quant_errors.finite_esd(np.sqrt(max(cov_integrated[index, index], 0.0))),
+            })
+        return {
+            "method": "scale",
+            "reduced_chi2": covariance["reduced_chi2"],
+            "chi2": covariance["chi2"],
+            "dof": covariance["dof"],
+            "n_obs": covariance["n_obs"],
+            "n_param": covariance["n_param"],
+            "parameters": [],
+            "global_esds": {},
+            "phase_esds": phase_esds,
+            "line_intensity": line_intensity,
+            "integrated": integrated,
+            "cov_line_intensity": cov_line,
+            "cov_integrated": cov_integrated,
+            "note": quant_errors.WEIGHT_ERROR_NOTE,
+        }
+
+    def _jacobian_error_analysis(self) -> Optional[Dict]:
+        """
+        Standard deviations from one linearisation at the refined solution.
+
+        Each free parameter is nudged and the change in the weighted residual
+        is the column of the Jacobian. Le Bail and Pawley intensities are held
+        at the values the last cycle partitioned out: letting them re-fit on
+        every probe would flatten the very derivative being measured, because
+        those intensities are defined to absorb the data.
+        """
+        if not self.experimental_data or not self.phases:
+            return None
+        specs = self._error_parameter_specs()
+        if not specs:
+            return None
+
+        saved_globals = copy.deepcopy(self.global_parameters)
+        saved_params = [copy.deepcopy(phase["parameters"]) for phase in self.phases]
+        frozen = self._freeze_extracted
+        try:
+            self._freeze_extracted = False
+            self._refresh_extracted()
+            self._freeze_extracted = True
+            base_residual, base_quantities = self._error_snapshot()
+            if len(base_residual) == 0:
+                return None
+            jacobian = np.zeros((len(base_residual), len(specs)))
+            quantity_jacobian = np.zeros((len(base_quantities), len(specs)))
+            for column, spec in enumerate(specs):
+                spec["apply"]()
+                try:
+                    residual, quantities = self._error_snapshot()
+                except Exception as error:
+                    self._log(f"  Error probe failed for {spec['name']}: {error}")
+                    continue
+                finally:
+                    spec["restore"]()
+                if len(residual) != len(base_residual) or len(quantities) != len(base_quantities):
+                    continue
+                step = spec["step"]
+                if step == 0:
+                    continue
+                jacobian[:, column] = (residual - base_residual) / step
+                difference = (quantities - base_quantities) / step
+                difference[~np.isfinite(difference)] = 0.0
+                quantity_jacobian[:, column] = difference
+        finally:
+            self.global_parameters = saved_globals
+            for phase, saved in zip(self.phases, saved_params):
+                phase["parameters"] = saved
+            self._freeze_extracted = frozen
+
+        jacobian = np.nan_to_num(jacobian, nan=0.0, posinf=0.0, neginf=0.0)
+        column_norm = np.linalg.norm(jacobian, axis=0)
+        span = float(np.max(column_norm)) if len(column_norm) else 0.0
+        dead = column_norm <= 1e-8 * max(span, 1e-15)
+        jacobian[:, dead] = 0.0
+
+        chi2 = float(np.dot(base_residual, base_residual))
+        n_obs = int(len(base_residual))
+        n_param = int(np.sum(~dead))
+        dof = max(n_obs - max(n_param, 0), 1)
+        factor = chi2 / dof if n_param else float("nan")
+        if n_param == 0 or not np.isfinite(factor):
+            return None
+        covariance = quant_errors.covariance_from_gram(jacobian.T @ jacobian, factor)
+        if dead.any():
+            covariance[dead, :] = 0.0
+            covariance[:, dead] = 0.0
+        parameter_esd = np.sqrt(np.maximum(np.diag(covariance), 0.0))
+        parameter_esd[dead] = np.nan
+
+        quantity_jacobian = np.nan_to_num(
+            quantity_jacobian, nan=0.0, posinf=0.0, neginf=0.0
+        )
+        quantity_covariance = quantity_jacobian @ covariance @ quantity_jacobian.T
+        quantity_covariance = 0.5 * (quantity_covariance + quantity_covariance.T)
+        quantity_esd = np.sqrt(np.maximum(np.diag(quantity_covariance), 0.0))
+        row_norm = np.linalg.norm(quantity_jacobian, axis=1)
+        row_span = float(np.max(row_norm)) if len(row_norm) else 0.0
+        unchanged = row_norm <= 1e-8 * max(row_span, 1e-15)
+        quantity_esd[unchanged] = np.nan
+
+        n_phase = len(self.phases)
+        n_keys = len(self._ERROR_PHASE_KEYS)
+        line_index = [i * n_keys for i in range(n_phase)]
+        integrated_index = [i * n_keys + 1 for i in range(n_phase)]
+        phase_esds = []
+        for index in range(n_phase):
+            block = {}
+            for key_index, key in enumerate(self._ERROR_PHASE_KEYS):
+                block[key] = quant_errors.finite_esd(
+                    quantity_esd[index * n_keys + key_index]
+                )
+            phase_esds.append(block)
+        global_esds = {}
+        offset = n_phase * n_keys
+        for key_index, key in enumerate(self._ERROR_GLOBAL_KEYS):
+            global_esds[key] = quant_errors.finite_esd(quantity_esd[offset + key_index])
+
+        parameters = []
+        for column, spec in enumerate(specs):
+            parameters.append({
+                "phase": spec["phase"],
+                "name": spec["name"],
+                "value": spec["value"],
+                "esd": quant_errors.finite_esd(parameter_esd[column]),
+                "at_bound": bool(spec["at_bound"]),
+            })
+
+        self._log(
+            f"Error analysis: reduced χ² = {factor:.3f} "
+            f"({n_param} parameters, {dof} degrees of freedom)"
+        )
+        return {
+            "method": "jacobian",
+            "reduced_chi2": float(factor) if np.isfinite(factor) else None,
+            "chi2": chi2,
+            "dof": dof,
+            "n_obs": n_obs,
+            "n_param": n_param,
+            "parameters": parameters,
+            "global_esds": global_esds,
+            "phase_esds": phase_esds,
+            "line_intensity": np.asarray(base_quantities[line_index], dtype=float),
+            "integrated": np.asarray(base_quantities[integrated_index], dtype=float),
+            "cov_line_intensity": quantity_covariance[np.ix_(line_index, line_index)],
+            "cov_integrated": quantity_covariance[np.ix_(integrated_index, integrated_index)],
+            "note": quant_errors.WEIGHT_ERROR_NOTE,
+        }
+
+    def _error_parameter_specs(self) -> List[Dict]:
+        """One record per parameter the refinement was allowed to move."""
+        specs = []
+        flags = {
+            "zero_shift": "refine_zero_shift",
+            "displacement": "refine_displacement",
+            "axial_asymmetry": "refine_axial_asymmetry",
+            "alpha2_ratio": "refine_alpha2_ratio",
+        }
+        for name, flag in flags.items():
+            if not self.global_parameters.get(flag, False):
+                continue
+            value = float(self.global_parameters.get(name, 0.0) or 0.0)
+            lower, upper = self._GLOBAL_ERROR_BOUNDS[name]
+            step = self._difference_step(value, lower, upper)
+            if step == 0.0:
+                continue
+            specs.append(self._global_spec(name, value, step, lower, upper))
+
+        if self.global_parameters.get("refine_background", False):
+            coefficients = list(self.global_parameters.get("background_coeffs") or [])
+            for index, coefficient in enumerate(coefficients):
+                value = float(coefficient)
+                step = 1e-4 * max(abs(value), 1.0)
+                specs.append(self._background_spec(index, coefficients, value, step))
+
+        for phase_index, phase in enumerate(self.phases):
+            params = phase["parameters"]
+            vector, bounds, names = self._create_parameter_vector(params, log=False)
+            if len(vector) == 0:
+                continue
+            saved = copy.deepcopy(params)
+            for index, name in enumerate(names):
+                value = float(vector[index])
+                lower, upper = bounds[index]
+                step = self._difference_step(value, lower, upper)
+                if step == 0.0:
+                    continue
+                specs.append(self._phase_spec(
+                    phase_index, saved, vector, names, index, name, value, step,
+                    lower, upper,
+                ))
+        return specs
+
+    @staticmethod
+    def _difference_step(value: float, lower: float, upper: float) -> float:
+        """A probe step that stays inside the bounds the refinement used."""
+        span = float(upper) - float(lower)
+        if not np.isfinite(span) or span <= 0:
+            return 0.0
+        step = 1e-4 * max(span, abs(float(value)), 1e-3)
+        if value + step <= upper:
+            return float(step)
+        if value - step >= lower:
+            return float(-step)
+        if upper - value >= value - lower and upper > value:
+            return float(upper - value)
+        if value > lower:
+            return float(lower - value)
+        return 0.0
+
+    def _global_spec(self, name, value, step, lower, upper) -> Dict:
+        original = float(self.global_parameters.get(name, 0.0) or 0.0)
+
+        def apply(name=name, target=original + step):
+            self.global_parameters[name] = target
+
+        def restore(name=name, target=original):
+            self.global_parameters[name] = target
+
+        return {
+            "phase": None, "name": name, "value": value, "step": step,
+            "at_bound": self._at_bound(value, lower, upper),
+            "apply": apply, "restore": restore,
+        }
+
+    def _background_spec(self, index, coefficients, value, step) -> Dict:
+        original = list(coefficients)
+
+        def apply(index=index, original=original, step=step):
+            trial = list(original)
+            trial[index] = original[index] + step
+            self.global_parameters["background_coeffs"] = trial
+
+        def restore(original=original):
+            self.global_parameters["background_coeffs"] = list(original)
+
+        return {
+            "phase": None, "name": f"background_{index}", "value": value,
+            "step": step, "at_bound": False, "apply": apply, "restore": restore,
+        }
+
+    def _phase_spec(self, phase_index, saved, vector, names, index, name,
+                    value, step, lower, upper) -> Dict:
+        phase = self.phases[phase_index]
+        base = np.asarray(vector, dtype=float)
+
+        def apply(phase=phase, saved=saved, base=base, names=names,
+                  index=index, step=step):
+            trial = base.copy()
+            trial[index] = base[index] + step
+            updated = self._vector_to_parameters(trial, names, saved)
+            merged = copy.deepcopy(saved)
+            merged.update(updated)
+            if "unit_cell" in updated:
+                merged["unit_cell"] = updated["unit_cell"]
+            phase["parameters"] = merged
+
+        def restore(phase=phase, saved=saved):
+            phase["parameters"] = copy.deepcopy(saved)
+
+        return {
+            "phase": phase_index, "name": name, "value": value, "step": step,
+            "at_bound": self._at_bound(value, lower, upper),
+            "apply": apply, "restore": restore,
+        }
+
+    @staticmethod
+    def _at_bound(value: float, lower: float, upper: float) -> bool:
+        span = float(upper) - float(lower)
+        if span <= 0:
+            return False
+        return (value - lower) <= 1e-4 * span or (upper - value) <= 1e-4 * span
+
+    def _error_snapshot(self):
+        """Weighted residual, and the quantities the uncertainties are for."""
+        observed = np.asarray(self.experimental_data["intensity"], dtype=float)
+        errors = np.maximum(
+            np.asarray(self.experimental_data["errors"], dtype=float), 1e-12
+        )
+        patterns = [
+            self._calculate_phase_pattern(index, phase["parameters"])
+            for index, phase in enumerate(self.phases)
+        ]
+        calculated = np.sum(patterns, axis=0) + self._calculate_background()
+        residual = self._fitted_residual((observed - calculated) / errors)
+        quantities = self._error_quantities(patterns)
+        return residual, quantities
+
+    def _error_quantities(self, patterns: List[np.ndarray]) -> np.ndarray:
+        values = []
+        for index, phase in enumerate(self.phases):
+            params = phase["parameters"]
+            cell = params.get("unit_cell") or {}
+            area, _ = self._strongest_line_area(index)
+            theo = np.asarray(
+                phase["theoretical_peaks"].get("intensity", []), dtype=float
+            )
+            reference_max = float(np.max(theo)) if len(theo) else 0.0
+            scale = float(params.get("scale_factor", 0.0) or 0.0)
+            values.extend([
+                scale * reference_max * area,
+                float(np.sum(patterns[index])),
+                scale,
+                float(params.get("microstrain", 0.0) or 0.0),
+                float(params.get("crystallite_size", 0.0) or 0.0),
+                self._cell_number(cell, "a"),
+                self._cell_number(cell, "b"),
+                self._cell_number(cell, "c"),
+                self._cell_number(cell, "alpha"),
+                self._cell_number(cell, "beta"),
+                self._cell_number(cell, "gamma"),
+                self._cell_number(cell, "volume"),
+            ])
+        for key in self._ERROR_GLOBAL_KEYS:
+            try:
+                values.append(float(self.global_parameters.get(key, 0.0) or 0.0))
+            except (TypeError, ValueError):
+                values.append(np.nan)
+        return np.asarray(values, dtype=float)
+
+    @staticmethod
+    def _cell_number(cell: Dict, key: str) -> float:
+        try:
+            value = float(cell.get(key))
+        except (TypeError, ValueError):
+            return float("nan")
+        return value if np.isfinite(value) else float("nan")
 
     def generate_refinement_report(self) -> str:
         """Generate detailed refinement report"""
@@ -2699,6 +3225,63 @@ class LeBailRefinement:
                 report.append(f"  Space group: {space_group}")
             report.append("")
             
+        summary = self.phase_summary()
+        analysis = self._error_analysis or {}
+        chi2 = analysis.get("reduced_chi2")
+        if chi2 is not None and np.isfinite(float(chi2)):
+            report.append(
+                f"Reduced χ² = {float(chi2):.3f} "
+                f"({analysis.get('n_param', 0)} parameters, "
+                f"{analysis.get('dof', 0)} degrees of freedom)"
+            )
+            report.append(
+                "Uncertainties below are estimated standard deviations from the "
+                "least-squares covariance, multiplied by √(reduced χ²)."
+            )
+            if any(item.get("at_bound") for item in analysis.get("parameters") or []):
+                report.append(
+                    "A parameter sitting on a bound has a one-sided error; "
+                    "the number is the curvature on the allowed side of the bound."
+                )
+            durbin = final_iteration["r_factors"].get("durbin_watson")
+            if durbin is not None and np.isfinite(float(durbin)) and abs(float(durbin) - 2.0) > 0.4:
+                report.append(
+                    "The residuals are still correlated, so these standard "
+                    "deviations understate the real uncertainty."
+                )
+            report.append("")
+        for row in summary:
+            parts = []
+            weight = row.get("weight_percent")
+            if weight is not None:
+                parts.append(
+                    "wt% " + quant_errors.format_weight(weight, row.get("weight_percent_esd"), digits=2)
+                )
+            if row.get("scale_esd") is not None:
+                parts.append(f"scale {row['scale']:.4g} ± {row['scale_esd']:.3g}")
+            esds = row.get("esds") or {}
+            for key, label in (
+                ("a", "a"), ("b", "b"), ("c", "c"), ("volume", "V"),
+                ("microstrain", "microstrain"), ("crystallite_size", "size"),
+            ):
+                err = esds.get(key)
+                if err is not None:
+                    parts.append(f"σ({label})={err:.4g}")
+            if parts:
+                report.append(f"  {row['name']}: " + ", ".join(parts))
+            note = row.get("weight_esd_note")
+            if note:
+                report.append(f"    {note}")
+        globals_esd = analysis.get("global_esds") or {}
+        for label, key in (("zero shift", "zero_shift"), ("displacement", "displacement")):
+            err = globals_esd.get(key)
+            if err is None:
+                continue
+            value = float(self.global_parameters.get(key, 0.0) or 0.0)
+            report.append(f"  {label}: {value:+.4f}° ± {err:.4f}°")
+        if summary:
+            report.append("")
+
         # Quality assessment
         rwp = final_iteration['r_factors']['Rwp']
         if rwp < 5.0:

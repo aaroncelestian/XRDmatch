@@ -18,6 +18,7 @@ from PyQt5.QtWidgets import (
 )
 
 from utils import kalpha_filter as kalpha
+from utils.quant_errors import format_weight
 from utils.multi_phase_analyzer import MultiPhaseAnalyzer
 from utils.lebail_refinement import LeBailRefinement
 from gui import display_settings, refinement_table
@@ -792,7 +793,8 @@ class RefineStage(QWidget):
         if quantified:
             quantified.sort(key=lambda r: -r["weight_percent"])
             headline = ", ".join(
-                f"{row['name']} {row['weight_percent']:.1f}%" for row in quantified[:4]
+                f"{row['name']} {format_weight(row['weight_percent'], row.get('weight_percent_esd'))}%"
+                for row in quantified[:4]
             )
             message += f". {headline}"
         elif inner.get("intensity_model") == "extract":

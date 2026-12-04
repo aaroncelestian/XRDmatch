@@ -15,6 +15,7 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.figure import Figure
 from utils.cif_parser import CIFParser
+from utils.quant_errors import jeffreys_proportion_esd
 from utils.multi_phase_analyzer import MultiPhaseAnalyzer
 from utils.two_theta_shift import DISPLACEMENT, shift_pattern
 from scipy.special import wofz
@@ -224,9 +225,13 @@ class PhaseMatchingThread(QThread):
         combined_score = (self.peak_weight * match_score + 
                          self.corr_weight * correlation_result['correlation'])
         
+        n_theoretical = int(len(theo_two_theta))
+        fraction_esd = jeffreys_proportion_esd(len(matches), n_theoretical)
         return {
             'phase': phase,
             'matches': matches,
+            'n_theoretical_lines': n_theoretical,
+            'match_fraction_esd': fraction_esd,
             'match_score': match_score,
             'coverage': coverage,
             'intensity_weighted_score': intensity_weighted_score,
@@ -1148,8 +1153,20 @@ class MatchingTab(QWidget):
             coverage_item = QTableWidgetItem(f"{result['coverage']:.3f}")
             self.results_table.setItem(i, 5, coverage_item)
             
-            # Number of matches
-            matches_item = QTableWidgetItem(str(len(result['matches'])))
+            # Number of matches, with the counting uncertainty on that fraction
+            n_hit = len(result['matches'])
+            n_theo = result.get('n_theoretical_lines') or 0
+            fraction_esd = result.get('match_fraction_esd')
+            if n_theo and fraction_esd is not None:
+                matches_text = f"{n_hit}/{n_theo} ±{float(fraction_esd) * n_theo:.1f}"
+            else:
+                matches_text = str(n_hit)
+            matches_item = QTableWidgetItem(matches_text)
+            matches_item.setToolTip(
+                "Theoretical lines that landed on an experimental peak. "
+                "The ± is a Jeffreys binomial standard error, so a complete "
+                "match is not reported as exact."
+            )
             self.results_table.setItem(i, 6, matches_item)
             
             # R-squared
@@ -1802,7 +1819,9 @@ class MatchingTab(QWidget):
                 'Formula': phase.get('formula', 'Unknown'),
                 'Match_Score': result['match_score'],
                 'Coverage': result['coverage'],
-                'Num_Matches': len(result['matches'])
+                'Num_Matches': len(result['matches']),
+                'Num_Theoretical_Lines': result.get('n_theoretical_lines'),
+                'Match_Fraction_ESD': result.get('match_fraction_esd'),
             })
             
         # Save as CSV or text

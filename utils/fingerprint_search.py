@@ -16,6 +16,7 @@ import numpy as np
 from scipy.special import betainc
 
 from utils import search_debug
+from utils.quant_errors import jeffreys_proportion_esd
 from utils.two_theta_shift import DISPLACEMENT, apply_shift, fit_shift
 
 
@@ -250,6 +251,9 @@ def fingerprint_score(
         "intensity_agreement": 0.0,
         "missing_strong": [],
         "matched_two_theta": [],
+        "line_fraction_esd": None,
+        "mean_abs_offset": None,
+        "mean_abs_offset_esd": None,
         "shift": float(shift),
         "shift_model": shift_model,
     }
@@ -365,6 +369,19 @@ def fingerprint_score(
     score = enrichment * quality * penalty
     residual_score = residual_enrichment * quality * penalty
 
+    found_offsets = offsets[found_mask]
+    if len(found_offsets):
+        mean_abs_offset = float(np.mean(found_offsets))
+        if len(found_offsets) >= 2:
+            mean_abs_offset_esd = float(
+                np.std(found_offsets, ddof=1) / np.sqrt(len(found_offsets))
+            )
+        else:
+            mean_abs_offset_esd = None
+    else:
+        mean_abs_offset = None
+        mean_abs_offset_esd = None
+
     return {
         "score": float(np.clip(score, 0.0, 1.0)),
         "presence": presence,
@@ -380,9 +397,66 @@ def fingerprint_score(
         "intensity_agreement": float(agreement) if agreement is not None else None,
         "missing_strong": [float(t) for t in obs_tt[~found_mask]],
         "matched_two_theta": [float(t) for t in exp_matched[found_mask]],
+        "line_fraction_esd": float(jeffreys_proportion_esd(n_found, n_expected)),
+        "mean_abs_offset": mean_abs_offset,
+        "mean_abs_offset_esd": mean_abs_offset_esd,
         "shift": float(fitted_shift),
         "shift_model": shift_model,
     }
+
+
+def line_count_summary(info: Optional[dict]) -> str:
+    """``9/10 ±0.9`` — lines found, with the counting uncertainty."""
+    if not info or not info.get("n_expected"):
+        return "—"
+    text = f"{int(info['n_found'])}/{int(info['n_expected'])}"
+    esd = info.get("line_fraction_esd")
+    try:
+        esd = float(esd)
+    except (TypeError, ValueError):
+        return text
+    if not np.isfinite(esd):
+        return text
+    return f"{text} ±{esd * int(info['n_expected']):.1f}"
+
+
+def line_count_explanation(info: Optional[dict]) -> Optional[str]:
+    """One sentence on what the ± on a line count means, or None."""
+    if not info or not info.get("n_expected"):
+        return None
+    esd = info.get("line_fraction_esd")
+    try:
+        esd = float(esd)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(esd):
+        return None
+    count_esd = esd * int(info["n_expected"])
+    return (
+        f"Counting uncertainty ±{count_esd:.1f} lines "
+        "(Jeffreys binomial standard error; a perfect line count is not exact)"
+    )
+
+
+def offset_summary(info: Optional[dict]) -> Optional[str]:
+    """Mean |Δ2θ| of the matched lines, with the standard error of that mean."""
+    if not info:
+        return None
+    mean = info.get("mean_abs_offset")
+    try:
+        mean = float(mean)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(mean):
+        return None
+    esd = info.get("mean_abs_offset_esd")
+    try:
+        esd = float(esd)
+    except (TypeError, ValueError):
+        esd = float("nan")
+    if np.isfinite(esd):
+        return f"{mean:.4f}° ± {esd:.4f}°"
+    return f"{mean:.4f}°"
 
 
 def build_peak_mask(

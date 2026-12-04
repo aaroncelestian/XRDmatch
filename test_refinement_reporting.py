@@ -119,6 +119,10 @@ def test_missing_rir_falls_back_to_pattern_contribution():
     for row in summary:
         assert row["weight_percent"] == pytest.approx(row["contribution_percent"])
     assert sum(row["weight_percent"] for row in summary) == pytest.approx(100.0, abs=0.5)
+    esds = [row["weight_percent_esd"] for row in summary]
+    assert all(esd is not None and esd > 0 for esd in esds)
+    # Two phases of one mixture: the errors are equal and opposite.
+    assert esds[0] == pytest.approx(esds[1], rel=1e-3, abs=1e-3)
 
 
 def test_the_only_rir_phase_is_not_reported_as_the_whole_sample():
@@ -143,6 +147,7 @@ def test_extraction_still_reports_no_weight_percent():
     )["refinement_results"]["phase_summary"]
     assert all(row["weight_percent"] is None for row in summary)
     assert all(row["weight_percent_basis"] is None for row in summary)
+    assert all(row["weight_percent_esd"] is None for row in summary)
 
 
 def test_the_fallback_is_declared_in_the_reporting():
@@ -261,6 +266,31 @@ def test_carried_lattice_scale_is_reflected_in_the_reported_cell():
 @pytest.fixture(scope="module")
 def results():
     return _refine({**BASE_PARAMS, "refine_displacement": True})
+
+
+def test_weight_percents_carry_standard_deviations(results):
+    """The fit's covariance, not a second copy of the weight itself."""
+    summary = results["refinement_results"]["phase_summary"]
+    esds = [row["weight_percent_esd"] for row in summary]
+    assert all(esd is not None and esd > 0 for esd in esds)
+    assert esds[0] == pytest.approx(esds[1], rel=1e-3, abs=1e-3)
+
+    analysis = results["refinement_results"]["error_analysis"]
+    assert analysis["reduced_chi2"] > 0
+    assert analysis["global_esds"]["zero_shift"] > 0
+    assert analysis["global_esds"]["displacement"] > 0
+    assert summary[0]["esds"]["a"] > 0
+
+
+def test_summary_table_shows_the_weight_error(results):
+    labels = [label for label, _ in refinement_table.SUMMARY_COLUMNS]
+    assert "σ(wt%)" in labels
+    column = labels.index("σ(wt%)")
+    for row in refinement_table.summary_rows(results):
+        assert len(row) == len(labels)
+        assert row[column] not in ("", "—")
+    tips = refinement_table.summary_tooltips(results)
+    assert all(len(tip) == len(labels) for tip in tips)
 
 
 def test_summary_table_reports_the_whole_cell(results):

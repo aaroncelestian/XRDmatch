@@ -14,12 +14,14 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from utils.profile_functions import skew_description
+from utils.quant_errors import WEIGHT_ERROR_NOTE
 
 # (label, tooltip) for the per-phase summary table
 SUMMARY_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("Phase", "Mineral name and formula"),
     ("wt%", "Chung RIR weight percent where every phase has an I/Ic, "
             "otherwise each phase's share of the fitted pattern"),
+    ("σ(wt%)", WEIGHT_ERROR_NOTE),
     ("Scale", "Refined scale factor"),
     ("Strain", "Microstrain, Δd/d × 10⁻⁶"),
     ("a (Å)", "Refined a axis"),
@@ -37,6 +39,7 @@ SUMMARY_COLUMNS: Tuple[Tuple[str, str], ...] = (
 RIR_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("Phase", ""),
     ("wt%", "Chung RIR weight percent"),
+    ("σ(wt%)", WEIGHT_ERROR_NOTE),
     ("Scale", "Refined scale factor"),
     ("Fitted I", "Integrated intensity of the strongest line, which is what I/Ic is defined on"),
     ("RIR", "I/I_corundum from AMCSD"),
@@ -128,6 +131,49 @@ def phases_missing_rir(results: Optional[Dict]) -> List[str]:
     ]
 
 
+def _wt_esd(value) -> str:
+    """Weight-percent standard deviation. Above 100 the split is not determined."""
+    number = _number(value, ".2f")
+    if number == _MISSING:
+        return _MISSING
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return _MISSING
+    if value >= 100:
+        return ">100"
+    if 0 < value < 0.005:
+        return "<0.01"
+    return number
+
+
+def _esd_number(value) -> str:
+    """A parameter standard deviation, in a width that suits its size."""
+    if value is None:
+        return _MISSING
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return _MISSING
+    if not np.isfinite(value) or value < 0:
+        return _MISSING
+    if value == 0:
+        return "0"
+    if value >= 1000 or value < 0.001:
+        return f"{value:.3g}"
+    if value >= 10:
+        return f"{value:.2f}"
+    return f"{value:.4f}"
+
+
+def _with_esd(value, esd, spec: str) -> str:
+    text = _number(value, spec)
+    err = _esd_number(esd)
+    if text == _MISSING or err == _MISSING:
+        return text
+    return f"{text} ± {err}"
+
+
 def _number(value, spec: str, missing: str = _MISSING) -> str:
     if value is None:
         return missing
@@ -171,6 +217,7 @@ def summary_rows(results: Optional[Dict]) -> List[List[str]]:
         rows.append([
             str(phase.get("name") or f"Phase {index + 1}"),
             _number(phase.get("weight_percent"), ".1f"),
+            _wt_esd(phase.get("weight_percent_esd")),
             _number(phase.get("scale"), ".4g"),
             _number(phase.get("microstrain"), ".0f"),
             _number(cell.get("a"), ".4f"),
@@ -192,10 +239,17 @@ def summary_tooltips(results: Optional[Dict]) -> List[List[str]]:
     tooltips = []
     for phase in inner.get("phase_summary") or []:
         base = phase.get("base_unit_cell") or {}
-        wt_note = _WEIGHT_NOTES.get(
+        basis_note = _WEIGHT_NOTES.get(
             phase.get("weight_percent_basis"),
             "Not available for a Le Bail extraction",
         )
+        extra = phase.get("weight_esd_note") or ""
+        esd = phase.get("weight_percent_esd")
+        if esd is not None:
+            wt_note = f"{basis_note} σ = {_wt_esd(esd)} wt%. {extra or WEIGHT_ERROR_NOTE}"
+        else:
+            wt_note = basis_note
+        esd_note = extra or (WEIGHT_ERROR_NOTE if esd is not None else "")
         free = ", ".join(phase.get("cell_free") or ())
         cell_note = (
             f"Free: {free}. Anything not listed is held by the symmetry of the "
@@ -204,7 +258,7 @@ def summary_tooltips(results: Optional[Dict]) -> List[List[str]]:
         )
         tooltips.append([
             str(phase.get("formula") or ""),
-            wt_note, "", "",
+            wt_note, esd_note, "", "",
             _start_note(base.get("a")), _start_note(base.get("b")),
             _start_note(base.get("c")),
             _start_note(base.get("alpha"), "°"), _start_note(base.get("beta"), "°"),
@@ -232,6 +286,7 @@ def rir_rows(result: Optional[Dict]) -> List[List[str]]:
         rows.append([
             str(phase.get("name") or f"Phase {index + 1}"),
             _number(phase.get("weight_percent"), ".1f"),
+            _wt_esd(phase.get("weight_percent_esd")),
             _number(phase.get("scale"), ".4g"),
             _number(phase.get("line_area"), ".4g"),
             _number(phase.get("rir") or None, ".3f"),
@@ -351,6 +406,8 @@ def global_rows(results: Optional[Dict]) -> List[Tuple[str, str]]:
         ("Durbin-Watson", _number(factors.get("durbin_watson"), ".3f")),
         ("Residuals look", _residual_character(factors.get("durbin_watson"))),
         ("Goodness of fit", _number(factors.get("GoF"), ".3f")),
+        ("Reduced χ²", _number(
+            (inner.get("error_analysis") or {}).get("reduced_chi2"), ".3f")),
         ("Fitted region", "Near modelled peaks only"
          if inner.get("fit_peak_regions_only") else "Whole pattern"),
         ("Cycles", str(inner.get("iterations") or _MISSING)),
@@ -358,8 +415,14 @@ def global_rows(results: Optional[Dict]) -> List[Tuple[str, str]]:
             "fixed": "Reference intensities (quantitative)",
             "extract": "Le Bail extraction (profile only)",
         }.get(model, str(model or _MISSING))),
-        ("Zero shift (°)", _number(globals_.get("zero_shift"), "+.5f")),
-        ("Sample displacement (°)", _number(globals_.get("displacement"), "+.5f")),
+        ("Zero shift (°)", _with_esd(
+            globals_.get("zero_shift"),
+            ((inner.get("error_analysis") or {}).get("global_esds") or {}).get("zero_shift"),
+            "+.5f")),
+        ("Sample displacement (°)", _with_esd(
+            globals_.get("displacement"),
+            ((inner.get("error_analysis") or {}).get("global_esds") or {}).get("displacement"),
+            "+.5f")),
         ("Instrument U", _number(globals_.get("u_param"), ".6f")),
         ("Instrument V", _number(globals_.get("v_param"), ".6f")),
         ("Instrument W", _number(globals_.get("w_param"), ".6f")),
@@ -394,6 +457,17 @@ def global_rows(results: Optional[Dict]) -> List[Tuple[str, str]]:
 _DETAIL_FIELDS = (
     ("Formula", lambda p: str(p.get("formula") or _MISSING)),
     ("Weight percent", lambda p: _number(p.get("weight_percent"), ".2f")),
+    ("σ(wt%)", lambda p: _wt_esd(p.get("weight_percent_esd"))),
+    ("σ(scale)", lambda p: _esd_number(p.get("scale_esd"))),
+    ("σ(microstrain)", lambda p: _esd_number((p.get("esds") or {}).get("microstrain"))),
+    ("σ(size) (µm)", lambda p: _esd_number((p.get("esds") or {}).get("crystallite_size"))),
+    ("σ(a) (Å)", lambda p: _esd_number((p.get("esds") or {}).get("a"))),
+    ("σ(b) (Å)", lambda p: _esd_number((p.get("esds") or {}).get("b"))),
+    ("σ(c) (Å)", lambda p: _esd_number((p.get("esds") or {}).get("c"))),
+    ("σ(α) (°)", lambda p: _esd_number((p.get("esds") or {}).get("alpha"))),
+    ("σ(β) (°)", lambda p: _esd_number((p.get("esds") or {}).get("beta"))),
+    ("σ(γ) (°)", lambda p: _esd_number((p.get("esds") or {}).get("gamma"))),
+    ("σ(V) (Å³)", lambda p: _esd_number((p.get("esds") or {}).get("volume"))),
     ("Weight percent from", lambda p: {
         "rir": "Chung RIR",
         "contribution": "Pattern contribution (RIR incomplete)",

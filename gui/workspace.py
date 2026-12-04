@@ -28,6 +28,7 @@ from gui.pattern_io import (
     PatternLoadError, load_pattern_file, normalize_for_comparison,
 )
 from utils import emphasis
+from utils.fingerprint_search import line_count_explanation, line_count_summary
 from utils.two_theta_shift import DISPLACEMENT, describe as describe_shift
 
 
@@ -884,7 +885,7 @@ class AnalysisWorkspace(QWidget):
             item = QTableWidgetItem("—")
             item.setToolTip("No fingerprint scoring for this hit")
             return item
-        text = f"{fp['n_found']}/{fp['n_expected']}"
+        text = line_count_summary(fp)
         if not fp.get("top_found", True):
             text += " ⚠"
         item = QTableWidgetItem(text)
@@ -893,6 +894,16 @@ class AnalysisWorkspace(QWidget):
             f"{fp['n_found']} of {fp['n_expected']} strong lines present",
             "Strongest line present" if fp.get("top_found") else "Strongest line MISSING",
         ]
+        count_note = line_count_explanation(fp)
+        if count_note:
+            tip.append(count_note)
+        if fp.get("mean_abs_offset") is not None:
+            offset = fp["mean_abs_offset"]
+            offset_esd = fp.get("mean_abs_offset_esd")
+            if offset_esd is not None:
+                tip.append(f"Mean |Δ2θ| {offset:.4f}° ± {offset_esd:.4f}°")
+            else:
+                tip.append(f"Mean |Δ2θ| {offset:.4f}°")
         if fp.get("intensity_consistency") is not None:
             tip.append(
                 f"Intensity consistency {fp['intensity_consistency']:.2f} "

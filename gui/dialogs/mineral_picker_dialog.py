@@ -20,6 +20,9 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.conditions import Conditions
+from utils.fingerprint_search import (
+    line_count_explanation, line_count_summary, offset_summary,
+)
 
 COLUMNS = [
     "Mineral", "Fit", "Lines", "Δ2θ", "Formula", "Cell a, b, c (Å)",
@@ -225,21 +228,27 @@ class MineralPickerDialog(QDialog):
             fit.setToolTip(self._fit_tooltip(fp))
             self.table.setItem(row, COL_FIT, fit)
 
-            lines_text = f"{fp['n_found']}/{fp['n_expected']}"
+            lines_text = line_count_summary(fp)
             if not fp.get("top_found", True):
                 lines_text += " ⚠"
             lines = _SortItem(lines_text, float(fp["n_found"]) / max(fp["n_expected"], 1))
-            lines.setToolTip(
+            count_note = line_count_explanation(fp) or (
                 "How many of this record's strong lines are present in your pattern"
-                + ("" if fp.get("top_found", True) else "\nIts strongest line is MISSING")
             )
+            if not fp.get("top_found", True):
+                count_note += "\nIts strongest line is MISSING"
+            lines.setToolTip(count_note)
             self.table.setItem(row, COL_LINES, lines)
 
             offset = self._mean_offset(fp)
-            item = _SortItem("—" if offset is None else f"{offset:.4f}°",
-                             9e9 if offset is None else offset)
+            offset_text = offset_summary(fp)
+            item = _SortItem(
+                "—" if offset is None else (offset_text or f"{offset:.4f}°"),
+                9e9 if offset is None else offset,
+            )
             item.setToolTip(
                 "How far this record's lines land from your peaks, on average.\n"
+                "The ± is the standard error of that mean.\n"
                 "Records of the same mineral often tie on score, and this is\n"
                 "what separates them."
             )
@@ -261,6 +270,9 @@ class MineralPickerDialog(QDialog):
             f"{fp['n_found']} of {fp['n_expected']} strong lines present",
             "Strongest line present" if fp.get("top_found") else "Strongest line MISSING",
         ]
+        count_note = line_count_explanation(fp)
+        if count_note:
+            tip.append(count_note)
         if fp.get("intensity_consistency") is not None:
             tip.append(
                 f"Intensity consistency {fp['intensity_consistency']:.2f} "

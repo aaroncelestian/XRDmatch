@@ -7,6 +7,8 @@ from scipy.interpolate import interp1d
 from scipy.optimize import minimize
 from typing import Dict, List, Tuple, Optional
 import copy
+from utils.quant_errors import format_weight
+
 from .lebail_refinement import LeBailRefinement
 
 class MultiPhaseAnalyzer:
@@ -679,6 +681,21 @@ class MultiPhaseAnalyzer:
         
         return optimized_scaling, subtracted_residue
     
+    @staticmethod
+    def _refined_weight(multi_phase_result: Dict, name: str) -> Optional[Dict]:
+        """The Le Bail summary row for this mineral, when the refinement has one."""
+        lebail = multi_phase_result.get("lebail_refinement") or {}
+        rows = []
+        if isinstance(lebail, dict):
+            rows = list(lebail.get("phase_summary") or [])
+            inner = lebail.get("refinement_results") or {}
+            if isinstance(inner, dict):
+                rows.extend(inner.get("phase_summary") or [])
+        for row in rows:
+            if row.get("name") == name:
+                return row
+        return None
+
     def calculate_phase_fractions(self, multi_phase_result: Dict) -> Dict[str, float]:
         """
         Prefer Chung RIR wt% when available; fall back to intensity contribution.
@@ -747,7 +764,16 @@ class MultiPhaseAnalyzer:
             report.append(f"  - Optimized Scaling: {phase_result['optimized_scaling']:.3f}")
             if rir is not None:
                 report.append(f"  - RIR: {rir:.3f}")
-            if wt is not None:
+            refined = self._refined_weight(multi_phase_result, phase_name)
+            if refined and refined.get("weight_percent") is not None:
+                report.append(
+                    "  - wt%: "
+                    + format_weight(
+                        refined["weight_percent"], refined.get("weight_percent_esd")
+                    )
+                    + "%"
+                )
+            elif wt is not None:
                 report.append(f"  - RIR wt%: {wt:.1f}%")
             else:
                 report.append(f"  - Estimated Fraction: {fraction:.1%} (no RIR)")

@@ -23,6 +23,11 @@ from typing import Callable, Dict, List, Optional, Sequence
 import numpy as np
 from scipy.optimize import nnls
 
+from utils.quant_errors import (
+    SINGLE_PHASE_NOTE, chung_weight_esds, finite_esd, format_weight,
+    read_rir_esd, scale_covariance,
+)
+
 DEFAULT_FWHM = 0.12
 DEFAULT_ETA = 0.3  # Lorentzian fraction
 
@@ -60,6 +65,38 @@ def phase_rir(*sources) -> Optional[float]:
             if np.isfinite(value) and value > 0:
                 return value
     return None
+
+
+def phase_rir_esd(*sources) -> Optional[float]:
+    """An I/Ic uncertainty stored on the phase, if there is one."""
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        candidates = [src]
+        if isinstance(src.get("phase"), dict):
+            candidates.append(src["phase"])
+        for candidate in candidates:
+            value = read_rir_esd(candidate)
+            if value is not None:
+                return value
+    return None
+
+
+def _pattern_errors(pattern: dict, observed: np.ndarray) -> np.ndarray:
+    """Counting errors in the same units as the pattern, or √I when absent."""
+    for key in ("intensity_error", "errors", "sigma"):
+        raw = pattern.get(key) if isinstance(pattern, dict) else None
+        if raw is None:
+            continue
+        errors = np.asarray(raw, dtype=float)
+        if len(errors) != len(observed):
+            continue
+        usable = np.isfinite(errors) & (errors > 0)
+        if not np.any(usable):
+            continue
+        fallback = np.sqrt(np.maximum(observed, 1.0))
+        return np.where(usable, errors, fallback)
+    return np.sqrt(np.maximum(observed, 1.0))
 
 
 def pseudo_voigt(two_theta: np.ndarray, centers: Sequence[float],
@@ -164,6 +201,7 @@ def fit_phase_intensities(
             "intensities": intensities,
             "reference_max": reference_max,
             "rir": phase_rir(entry, theo),
+            "rir_esd": phase_rir_esd(entry, theo),
         })
 
     if not usable:
@@ -183,6 +221,7 @@ def fit_phase_intensities(
     shifts = [0.0] * len(usable)
     columns = [column_for(i, 0.0) for i in range(len(usable))]
     design, scales, residual = solve(columns)
+    shift = 0.0
 
     if max_shift > 0:
         # One shift for all phases first: that is the instrument error, and
@@ -222,9 +261,18 @@ def fit_phase_intensities(
         shift = best_shift
 
     calculated = design @ scales
+    # The lines are zero between peaks. Counting the gaps would let the empty
+    # stretches, where a background-subtracted pattern is just noise, set the
+    # size of every uncertainty.
+    support = np.max(design, axis=1) > 0
+    covariance = scale_covariance(
+        design, observed, scales, _pattern_errors(pattern, observed), mask=support,
+    )
 
     results = []
-    for info, column, scale, phase_shift in zip(usable, columns, scales, shifts):
+    for index, (info, column, scale, phase_shift) in enumerate(
+        zip(usable, columns, scales, shifts)
+    ):
         scale = float(scale)
         results.append({
             "entry": info["entry"],
@@ -235,7 +283,10 @@ def fit_phase_intensities(
             # Strongest-line intensity: the quantity RIR is defined against.
             # Every phase shares one peak shape here, so the area factor that
             # turns this into an integrated intensity cancels in Chung's ratio.
+            "reference_max": info["reference_max"],
             "line_intensity": scale * info["reference_max"],
+            "rir_esd": info["rir_esd"],
+            "scale_esd": finite_esd(covariance["esd"][index]),
             "pattern_intensity": float(np.sum(column) * scale),
             "profile": column * scale,
         })
@@ -247,6 +298,10 @@ def fit_phase_intensities(
         "observed": observed,
         "calculated": calculated,
         "rwp": _weighted_rwp(observed, calculated),
+        "reduced_chi2": covariance["reduced_chi2"],
+        "scale_covariance": covariance["cov"],
+        "error_dof": covariance["dof"],
+        "error_n_obs": covariance["n_obs"],
         "explained_fraction": (
             float(np.sum(np.minimum(calculated, observed)) / total_observed)
             if total_observed > 0 else 0.0
@@ -297,6 +352,40 @@ def quantify(
             100.0 * term / total if (term is not None and total > 0) else None
         )
 
+    # The covariance is aligned with the phases in fit order, which is still
+    # the design-matrix order: the sort below has not happened yet.
+    intensities = np.array(
+        [phase.get("line_intensity", 0.0) for phase in fit["phases"]], dtype=float
+    )
+    refmax = np.array([
+        phase["reference_max"] if phase.get("reference_max") else 0.0
+        for phase in fit["phases"]
+    ], dtype=float)
+    cov_scale = np.asarray(fit.get("scale_covariance"), dtype=float)
+    if cov_scale.shape == (len(intensities), len(intensities)):
+        cov_intensity = cov_scale * np.outer(refmax, refmax)
+    else:
+        cov_intensity = np.zeros((len(intensities), len(intensities)))
+    rirs = np.array([
+        phase["rir"] if phase.get("rir") else np.nan for phase in fit["phases"]
+    ], dtype=float)
+    rir_esds = np.array([
+        phase["rir_esd"] if phase.get("rir_esd") else np.nan for phase in fit["phases"]
+    ], dtype=float)
+    weight_esds = chung_weight_esds(intensities, cov_intensity, rirs, rir_esds)
+    quantified = [phase for phase in fit["phases"] if phase.get("weight_percent") is not None]
+    for phase, esd in zip(fit["phases"], weight_esds):
+        if phase.get("weight_percent") is None:
+            phase["weight_percent_esd"] = None
+            continue
+        phase["weight_percent_esd"] = finite_esd(esd)
+        if len(quantified) == 1:
+            phase["weight_esd_note"] = SINGLE_PHASE_NOTE
+    # The covariance was aligned with the fit order. The sort below would
+    # leave it pointing at the wrong phases, and the per-phase errors already
+    # carry what a caller needs.
+    fit.pop("scale_covariance", None)
+
     fit["phases"].sort(
         key=lambda p: (p.get("weight_percent") is None, -(p.get("weight_percent") or 0.0))
     )
@@ -310,11 +399,16 @@ def summary_lines(result: Dict) -> List[str]:
     """Human-readable report, used for the status line and the details panel."""
     if not result:
         return ["No phases could be quantified."]
+    chi2 = result.get("reduced_chi2")
+    chi2_text = ""
+    if chi2 is not None and np.isfinite(float(chi2)):
+        chi2_text = f", reduced χ² {float(chi2):.2f}"
     lines = [
         f"RIR quantification — fit Rwp {result['rwp']:.1f}%, "
         f"{result['explained_fraction'] * 100:.0f}% of observed intensity explained, "
-        f"2θ shift {result.get('shift', 0.0):+.3f}°"
+        f"2θ shift {result.get('shift', 0.0):+.3f}°{chi2_text}"
     ]
+    quantified = 0
     for phase in result["phases"]:
         wt = phase.get("weight_percent")
         rir = phase.get("rir")
@@ -322,10 +416,13 @@ def summary_lines(result: Dict) -> List[str]:
             reason = "no RIR in database" if rir is None else "fitted to zero"
             lines.append(f"  {phase['name']}: not quantified ({reason})")
         else:
+            quantified += 1
             lines.append(
-                f"  {phase['name']}: {wt:.1f} wt%  "
+                f"  {phase['name']}: {format_weight(wt, phase.get('weight_percent_esd'))} wt%  "
                 f"(I={phase['line_intensity']:.3g}, RIR={rir:.3f})"
             )
+    if quantified == 1:
+        lines.append(f"  {SINGLE_PHASE_NOTE}")
     if result.get("skipped"):
         lines.append(f"  No reference pattern: {', '.join(result['skipped'])}")
     return lines
